@@ -134,6 +134,83 @@ int main(void) {
 
 @unittest.skipUnless(CC.is_file() and os.name == "nt", "existing F-drive Windows C compiler required")
 class ReplayTimingScope(unittest.TestCase):
+    def test_fps_report_drains_the_bounded_ring_and_labels_stalls(self):
+        with tempfile.TemporaryDirectory(prefix="hwaoi-fps-profile-") as temporary:
+            src = Path(temporary) / "profile.c"
+            exe = src.with_suffix(".exe")
+            src.write_text(r'''
+#include <assert.h>
+#include "fps_profile.c"
+
+struct PlatAppend { int unused; } file;
+struct PlatThread { PlatThreadFn fn; void *arg; } thread;
+volatile uint32_t prof_render_tid, prof_main_tid, prof_replay_tid;
+static uint64_t now = UINT64_C(10000000000);
+static char output[8192];
+static size_t length;
+
+void rt_log(const char *fmt, ...) { (void)fmt; }
+const char *cfg_value(const char *key) { (void)key; return "test"; }
+void res_sizes(unsigned out[2], unsigned scene[2]) { out[0] = scene[0] = 1920; out[1] = scene[1] = 1080; }
+int64_t frame_step_world_us(void) { return 123000; }
+int gfx_window_focused(void) { return 1; }
+uint64_t perf_count_total(int kind) { return kind == PERF_CNT_PIPE_BUILT ? 3 : 0; }
+uint64_t plat_now_ns(void) { return now; }
+uint64_t plat_process_cpu_ns(void) { return now / 2; }
+uint64_t plat_thread_cpu_ns(uint32_t tid) { (void)tid; return now / 2; }
+void plat_process_memory(uint64_t *ws, uint64_t *private_bytes) { *ws = 1024; *private_bytes = 2048; }
+uint32_t plat_process_id(void) { return 123; }
+int plat_exe_path(char *buf, size_t cap) { return snprintf(buf, cap, "X:/hwaoi.exe"); }
+void plat_file_mkdir_p(const char *dir) { assert(!strcmp(dir, "X:/logs")); }
+PlatAppend *plat_append_open(const char *name) { assert(strstr(name,"X:/logs/fps-profile-")); return &file; }
+int plat_append_write(PlatAppend *f, const void *p, size_t n) {
+    assert(f == &file && length + n < sizeof output);
+    memcpy(output + length, p, n);
+    length += n;
+    return 1;
+}
+void plat_event_init(PlatEvent *e, int manual, int set) { (void)e; (void)manual; (void)set; }
+void plat_event_set(PlatEvent *e) { (void)e; }
+int plat_event_wait_ns(PlatEvent *e, uint64_t ns) { (void)e; (void)ns; assert(0); return 0; }
+void plat_thread_priority(int priority) { assert(priority == PLAT_PRIO_BELOW_NORMAL); }
+PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
+    (void)name; thread = (PlatThread){fn, arg}; return &thread;
+}
+int plat_thread_join_ns(PlatThread *t, uint64_t ns) { assert(ns != 0); t->fn(t->arg); return 1; }
+
+int main(void) {
+    assert(fps_profile_start());
+    fps_profile_device("Fixture GPU", 123);
+    fps_profile_vram(1024, 4096, 1);
+    uint64_t wait[PERF_N] = {0};
+    fps_profile_frame(1, now, 0, 0, wait);
+    for (unsigned i = 0; i < RING - 2; i++) {
+        now += 16000000;
+        fps_profile_frame(i + 2, now, 16000000, 2000000, wait);
+    }
+    wait[PERF_PIPE] = 27000000;
+    now += 40000000;
+    fps_profile_frame(RING, now, 40000000, 30000000, wait);
+    fps_profile_frame(RING + 1, now, 0, 0, wait);
+    fps_profile_add(FPS_GPU_GAME, 123000000, 0);
+    fps_profile_add(FPS_ROMFS_DECODE, 36000000, 1u << 20);
+    assert(!length);
+    fps_profile_finish();
+    assert(strstr(output, "Fixture GPU") && strstr(output, "scene 1920x1080"));
+    assert(strstr(output, "frame 1024") && strstr(output, "pipeline 27.00"));
+    assert(strstr(output, "game 123.0") && strstr(output, "compressed 1.0 MiB / 36.0 ms"));
+    assert(strstr(output, "3 pipelines built") && strstr(output, "Profile samples dropped: 1"));
+    size_t final_length = length;
+    fps_profile_finish();
+    assert(length == final_length);
+}
+''', encoding="utf-8")
+            result = subprocess.run([str(CC), "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "runtime"),
+                                     str(src), "-o", str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_production_roles_and_concurrent_snapshots(self):
         folder = ROOT / "build/test/perf-replay-scope"
         folder.mkdir(parents=True, exist_ok=True)

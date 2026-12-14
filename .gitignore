@@ -80,3 +80,4 @@ desktop.ini
 
 # Agent task worktrees (tools/worktree.py)
 /.worktrees/
+agent/

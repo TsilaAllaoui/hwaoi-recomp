@@ -7,6 +7,7 @@
 
 #include "cfg.h"
 #include "flight.h"
+#include "fps_profile.h"
 #include "frametime_hist.h"
 #include "gfx.h"
 #include "host.h"
@@ -35,7 +36,7 @@ void perf_set_overlay(int mode) {
     __atomic_store_n(&perf_on, perf_base || mode == 2, __ATOMIC_RELAXED);
 }
 
-int perf_gpu_timing(void) { return (rt_trace & RT_TRACE_PERF) || __atomic_load_n(&overlay, __ATOMIC_RELAXED) == 2; }
+int perf_gpu_timing(void) { return fps_profile_on || (rt_trace & RT_TRACE_PERF) || __atomic_load_n(&overlay, __ATOMIC_RELAXED) == 2; }
 
 static volatile int64_t gpu_busy_total;
 
@@ -45,7 +46,10 @@ uint64_t perf_gpu_busy_total(void) { return (uint64_t)__atomic_load_n(&gpu_busy_
 
 static volatile int64_t present_gpu_ns, present_timed;
 
-void perf_present_gpu(uint64_t ns) { plat_add64(&present_gpu_ns, (int64_t)ns), plat_inc64(&present_timed); }
+void perf_present_gpu(uint64_t ns) {
+    plat_add64(&present_gpu_ns, (int64_t)ns), plat_inc64(&present_timed);
+    if (fps_profile_on) fps_profile_add(FPS_GPU_PRESENT, ns, 0);
+}
 
 void prof_start(void) {
     flight_init();
@@ -119,8 +123,10 @@ void perf_replay(uint64_t t0) {
 static volatile int64_t counts[PERF_CNT_N];   // running totals: the perf log and the flight recorder take differences
 
 void perf_count(int kind) {
-    if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_inc64(&counts[kind]);
+    if (fps_profile_on || __atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_inc64(&counts[kind]);
 }
+
+uint64_t perf_count_total(int kind) { return (uint64_t)__atomic_load_n(&counts[kind], __ATOMIC_RELAXED); }
 
 // ---- Frame-time summary, always on: every 60 s of play and at exit one line of frame count, mean fps, 1% low cutoff and the
 // frames over 25/50/100 ms, then the worst frames of the period with the render thread's waits in them. Per frame: a
@@ -158,6 +164,7 @@ static void ft_report(uint64_t now, const char *tag) {
 __attribute__((weak)) void gfx_exit_log(void) {}
 
 void perf_summary_flush(void) {   // at exit (prof_write)
+    fps_profile_finish();
     if (summary_t0) {
         ft_report(kern_now_ns(), "exit");
         gfx_exit_log();
@@ -354,6 +361,7 @@ void perf_present(uint64_t frame) {
     uint64_t now = kern_now_ns(), d = last ? now - last : 0;
     prof_sampler_frame(frame, now, last ? d : 0);
     uint64_t rep = ft_frame(frame, now, d);   // d is 0 on the first present: it only starts the period
+    if (fps_profile_on) fps_profile_frame(frame, now, d, rep, frame_ns);
     ab_b += rt_ab();
     cpu_placement();
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch

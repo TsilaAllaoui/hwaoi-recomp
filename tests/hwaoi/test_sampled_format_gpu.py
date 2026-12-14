@@ -48,6 +48,7 @@ def source():
 static VkCtx context;
 VkCtx *vk_ctx(void) {return &context;}
 void rt_fatal(const char *fmt,...) {va_list a;va_start(a,fmt);vfprintf(stderr,fmt,a);va_end(a);exit(73);}
+void rt_log(const char *fmt,...) {(void)fmt;}
 int vk_astc_native(VkFormat f) {(void)f;return 0;}
 int vk_astc_bc(void) {return 0;}
 static uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -184,7 +185,7 @@ int main(int argc,char **argv) {
 '''
     return (head + key + nodes + function(draw, "static VkImageViewType res_view_type(") +
             function(draw, "static VkComponentSwizzle swz_of(") + function(draw, "VkImageAspectFlags vk_exec_view_aspect(") +
-            function(draw, "static int sampled_format_compatible(") + function(draw, "static VkImageView get_view(") + tail)
+            function(draw, "static VkImageView get_view(") + tail)
 
 
 @unittest.skipUnless(os.name == "nt" and CC.is_file() and GLSL.is_file() and DEPS.is_dir(),

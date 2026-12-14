@@ -19,6 +19,7 @@
 
 #include "cfg.h"
 #include "flight.h"
+#include "fps_profile.h"
 #include "fs.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
@@ -61,6 +62,7 @@ void gfx_window_focus_changed(int in) {
 void gfx_window_closed(void) {
     rt_log("gfx: window closed; exiting");
     fs_save_flush();
+    romfs_flush_verification();
     vk_pipeline_save();
     prof_write();   // plat_exit runs no atexit handlers
     plat_exit(0);
@@ -276,9 +278,11 @@ static void flip_locked(void) {
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx};
+    uint64_t start = fps_profile_on ? plat_now_ns() : 0;
     vk_queue_lock();
     VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
     vk_queue_unlock();
+    if (start && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) fps_profile_add(FPS_PRESENT, plat_now_ns() - start, 0);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
@@ -622,7 +626,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (wsys_minimized() || !g_sc) goto out;
 
     unsigned slot = g_frame % FRAMES;
-    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    uint64_t gate = fps_profile_on ? plat_now_ns() : 0;
+    VkResult fence = vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
+    if (gate) fps_profile_add(FPS_PRESENT_FENCE, plat_now_ns() - gate, 0);
+    if (fence != VK_SUCCESS) {
         rt_log("gfx: present fence wait timed out");
         goto out;
     }
@@ -632,11 +639,15 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
     g_ts_on[slot] = 0;
     uint32_t idx = 0;
+    gate = fps_profile_on ? plat_now_ns() : 0;
     VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    if (gate) fps_profile_add(FPS_ACQUIRE, plat_now_ns() - gate, 0);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
+        gate = fps_profile_on ? plat_now_ns() : 0;
         r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        if (gate) fps_profile_add(FPS_ACQUIRE, plat_now_ns() - gate, 0);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame

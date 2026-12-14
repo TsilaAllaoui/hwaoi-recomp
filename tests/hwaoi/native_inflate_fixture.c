@@ -75,6 +75,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "path")) _putenv_s("HWAOI_ZLIB_DLL", "zlib1.dll");
     if (!strcmp(mode, "library")) _putenv_s("HWAOI_ZLIB_DLL", "F:/does-not-exist/zlib.dll");
     hwaoi_inflate_init(&m, 1);
+    if (hwaoi_inflate.mode && hwaoi_inflate_absolute(getenv("HWAOI_LIBDEFLATE_DLL")))
+        check(hwaoi_deflate.local != FLS_OUT_OF_INDEXES);
     if (!strcmp(mode, "compose")) {
         _putenv_s("HWAOI_POOL_DIAG", "1");
         hwaoi_pool_diag_init(&m, 1);

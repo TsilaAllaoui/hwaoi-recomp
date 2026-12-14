@@ -8,19 +8,20 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[2]
 CC=Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw/bin/clang.exe")
-DEPS=Path("F:/TotKDependencies/runtime/deps/include")
+DEPS=Path(os.environ.get("HWAOI_TEST_DEPS", "F:/TotKDependencies/runtime/deps"))/"include"
 sys.path.insert(0,str(ROOT/"tests"))
 from nvn2_compute_c0_test import function
 
 
 def source():
     text=(ROOT/"runtime/vk_exec_draw.c").read_text()
+    pipeline=(ROOT/"runtime/vk_pipeline.c").read_text()
     return r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include "vk_exec.h"
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"line %d: %s\n",__LINE__,#x);exit(1);}}while(0)
-''' + function(text,"static int pipeline_storage_writes(") + function(text,"static int indirect_can_stay_in_pass(") + r'''
+''' + function(pipeline,"static int pipeline_storage_writes(") + function(text,"static int indirect_can_stay_in_pass(") + r'''
 int main(void){
  VkPipeInfo pipeline={0};CHECK(!pipeline_storage_writes(&pipeline));CHECK(pipeline_storage_writes(NULL));
  GfxShaderRes resource={0};VkPipeBinding binding={.kind=GFX_RES_SSBO,.res=&resource};

@@ -60,6 +60,20 @@ typedef struct TexVkFormat {
     const char *reason;           // unmapped formats only: why there is no Vulkan format
 } TexVkFormat;
 
+// The mutable pairs used by HWAoI keep the same bytes and change the sampled transfer function.
+static inline int vk_sampled_view_compatible(const VkTexImage *img, const TexVkFormat *requested) {
+    VkFormat from = img->format, to = requested->vk;
+    if (from == to) return 1;
+    if (to != requested->ideal || requested->alpha_one || requested->expand_rgb || requested->chan[0] ||
+        img->alpha_one || img->chan[0] || img->aspect != VK_IMAGE_ASPECT_COLOR_BIT || img->samples != 1 ||
+        !(img->create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return 0;
+    return (from == VK_FORMAT_R8G8B8A8_SRGB && to == VK_FORMAT_R8G8B8A8_UNORM) ||
+           (from == VK_FORMAT_R8G8B8A8_UNORM && to == VK_FORMAT_R8G8B8A8_SRGB) ||
+           (from == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && to == VK_FORMAT_BC1_RGBA_SRGB_BLOCK) ||
+           (from == VK_FORMAT_BC3_UNORM_BLOCK && to == VK_FORMAT_BC3_SRGB_BLOCK) ||
+           (from == VK_FORMAT_BC7_UNORM_BLOCK && to == VK_FORMAT_BC7_SRGB_BLOCK);
+}
+
 // 1 when nvn_format (an NVNformat value) has a Vulkan mapping, 0 otherwise (out->reason says why). The mapping is
 // fixed per device: ASTC decodes to RGBA8 unless vk_astc_native (TOTK_ASTC) takes the format as it is, D24S8 is
 // D32S8, DEPTH24 is D32. Whether the GPU reports the features is a separate question (tex_vk_format_supported).

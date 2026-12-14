@@ -33,6 +33,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "fps_profile.h"
 #include "movie.h"
 #include "platform/platform.h"
 
@@ -315,6 +316,7 @@ static void worker(void *arg) {
         m->owed |= 1u << MOVIE_EV_INPUT;
         if (p.size > 0) {
             m->st.decode_ns += dt;
+            if (fps_profile_on) fps_profile_add(FPS_MOVIE, dt, 0);
             if (dt > m->st.max_ns) m->st.max_ns = dt;
             if (bad) rt_fatal("movie: VP9 frame layout differs from the configured %dx%d I420", w, h);
             if (e != VPX_CODEC_OK || !got) {

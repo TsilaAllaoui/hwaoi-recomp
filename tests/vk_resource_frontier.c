@@ -1,12 +1,14 @@
 // CPU fixture for vk_resource_frontier_test.py. Production functions/types are inserted at the markers below.
 // Every driver entry is redirected to an explicitly synthetic adapter. No window, loader, Vulkan device or GPU runs.
 #include <windows.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "vk.h"
+#include "fps_profile.h"
 #include "tex.h"
 #include "nvn_hmap.h"
 #include "platform/platform.h"
@@ -16,6 +18,7 @@
 #define vkWaitForFences synthetic_wait_fences
 #define vkDestroyImage synthetic_destroy_image
 #define vkDestroyImageView synthetic_destroy_view
+#define vkDestroyBufferView synthetic_destroy_buffer_view
 #define vmaDestroyImage synthetic_vma_destroy_image
 #define vmaDestroyBuffer synthetic_vma_destroy_buffer
 #define vkBeginCommandBuffer synthetic_begin
@@ -50,6 +53,13 @@ _Noreturn void rt_fatal(const char *format, ...) {
     fputc('\n', stderr); ExitProcess(21);
 }
 void rt_log(const char *format, ...) { (void)format; }
+int fps_profile_on;
+void fps_profile_add(int kind, uint64_t ns, uint64_t bytes) {
+    (void)kind; (void)ns; (void)bytes; check(0, "fixture has no FPS profile");
+}
+int tex_vk_format(int format, TexVkFormat *out) {
+    (void)format; (void)out; check(0, "fixture has no explicit texture view format"); return 0;
+}
 void perf_count(int kind) { (void)kind; }
 uint64_t perf_begin(void) { return 0; }
 void perf_replay(uint64_t start) { (void)start; }
@@ -83,9 +93,11 @@ static VkResult synthetic_query_results(VkDevice device, VkQueryPool pool, uint3
 @MEMORY_TYPES@
 #undef cmd_pool
 
-typedef struct { VkCommandBuffer cb; uint64_t fence; } CmdSlot;
+typedef struct { VkCommandBuffer cb; uint64_t fence; int next; } CmdSlot;
 static CmdSlot *slots;
-static int nslots, cur_slot;
+static int nslots, cur_slot, slot_cap;
+static int slot_free = -1, slot_head = -1, slot_tail = -1;
+static uint64_t gpu_reached = 1, slot_probe_fence;
 static uint64_t issued = 1, done = 1, cur_fence;
 static PlatMutex sub_lock, st_lock;
 static PlatCond cv_work;
@@ -150,6 +162,9 @@ static void synthetic_destroy_image(VkDevice d, VkImage i, const VkAllocationCal
 }
 static void synthetic_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
     (void)d; (void)a; destroyed((uintptr_t)v, 1);
+}
+static void synthetic_destroy_buffer_view(VkDevice d, VkBufferView v, const VkAllocationCallbacks *a) {
+    (void)d; (void)v; (void)a; check(0, "fixture has no buffer views");
 }
 static void synthetic_vma_destroy_image(VmaAllocator a, VkImage i, VmaAllocation m) {
     (void)a; (void)m; destroyed((uintptr_t)i, 0);

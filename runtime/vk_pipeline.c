@@ -135,7 +135,19 @@ typedef struct Pipe {
 } Pipe;
 
 static Layout *layouts[LAYOUT_BUCKETS];
+typedef struct SetLayout {
+    struct SetLayout *next;
+    uint64_t hash;
+    VkDescriptorSetLayout handle;
+    uint32_t count;
+    int push;
+    VkDescriptorSetLayoutBinding bindings[];
+} SetLayout;
+static SetLayout *set_layouts[LAYOUT_BUCKETS];
 static Pipe *pipes[PIPE_BUCKETS];
+static uint64_t pipe_hits;
+static uint64_t ready_epoch = 1;
+static _Thread_local struct { uint64_t epoch; Pipe *slots[256][2]; } ready_pipes;
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -613,9 +625,9 @@ static void vertex_input(const VkPipeState *s, VtxInput *v) {
     GfxShaderIo io[32];
     uint32_t used = gfx_shader_inputs(s->vs, io), streams = 0;
     int zero = 0;
-    memset(v, 0, sizeof *v);
-    for (int l = 0; l < 32; l++) {
-        if (!(used >> l & 1)) continue;
+    v->n_attr = v->n_bind = 0;
+    for (uint32_t mask = used; mask; mask &= mask - 1) {
+        int l = __builtin_ctz(mask);
         VkVertexInputAttributeDescription2EXT *a = &v->a[v->n_attr++];
         *a = (VkVertexInputAttributeDescription2EXT){.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
                                                      .location = (uint32_t)l};
@@ -630,8 +642,8 @@ static void vertex_input(const VkPipeState *s, VtxInput *v) {
             zero = 1;
         }
     }
-    for (uint32_t b = 0; b < 16; b++) {
-        if (!(streams >> b & 1)) continue;
+    for (uint32_t mask = streams; mask; mask &= mask - 1) {
+        uint32_t b = (uint32_t)__builtin_ctz(mask);
         uint32_t div = s->vstream[b].divisor;
         if (div > 1) LOG_ONCE("vk_pipeline: instance divisor %u treated as 1 (no VK_EXT_vertex_attribute_divisor)", div);
         v->b[v->n_bind++] = (VkVertexInputBindingDescription2EXT){
@@ -1569,6 +1581,33 @@ static int64_t bindings_sort(Bindings *B, uint64_t *h) {
     return total;
 }
 
+// All layout bindings here have no immutable samplers and are in binding order.
+static VkDescriptorSetLayout set_layout_get(const VkDescriptorSetLayoutBinding *bindings, uint32_t count, int push) {
+    size_t bytes = count * sizeof *bindings;
+    uint64_t hash = fnv(FNV0, &push, sizeof push);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t key[] = {bindings[i].binding, bindings[i].descriptorType, bindings[i].descriptorCount, bindings[i].stageFlags};
+        hash = fnv(hash, key, sizeof key);
+    }
+    SetLayout **head = &set_layouts[hash % LAYOUT_BUCKETS];
+    for (SetLayout *s = *head; s; s = s->next)
+        if (s->hash == hash && s->count == count && s->push == push && !memcmp(s->bindings, bindings, bytes))
+            return s->handle;
+    SetLayout *s = malloc(sizeof *s + bytes);
+    if (!s) return VK_NULL_HANDLE;
+    VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
+        .bindingCount = count, .pBindings = bindings};
+    if (vkCreateDescriptorSetLayout(P.device, &ci, NULL, &s->handle) != VK_SUCCESS) {
+        free(s);
+        return VK_NULL_HANDLE;
+    }
+    memcpy(s->bindings, bindings, bytes);
+    s->hash = hash, s->count = count, s->push = push, s->next = *head;
+    *head = s;
+    return s->handle;
+}
+
 static Layout *layout_get(Bindings *B) {
     uint64_t h = FNV0;
     int64_t total = bindings_sort(B, &h);
@@ -1581,17 +1620,14 @@ static Layout *layout_get(Bindings *B) {
     l->hash = h, l->n = B->n;
     memcpy(l->b, B->b, B->n * sizeof *B->b);
     l->push = total <= (int64_t)P.max_push;
-    VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                          .flags = l->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
-                                          .bindingCount = l->n, .pBindings = l->b};
-    if (vkCreateDescriptorSetLayout(P.device, &si, NULL, &l->set) != VK_SUCCESS) {
+    l->set = set_layout_get(l->b, l->n, l->push);
+    if (!l->set) {
         free(l);
         return NULL;
     }
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &l->set};
     if (vkCreatePipelineLayout(P.device, &pi, NULL, &l->layout) != VK_SUCCESS) {
-        vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
         free(l);
         return NULL;
     }
@@ -1628,18 +1664,9 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
     memcpy(l->b, B->b, n * sizeof *B->b);
     l->push = P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
     l->push1 = P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
-    VkDescriptorSetLayoutCreateInfo s0 = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                          .flags = l->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
-                                          .bindingCount = n0, .pBindings = l->b};
-    VkDescriptorSetLayoutCreateInfo s1 = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                          .flags = l->push1 ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
-                                          .bindingCount = n - n0, .pBindings = l->b + n0};
-    if (vkCreateDescriptorSetLayout(P.device, &s0, NULL, &l->set) != VK_SUCCESS) {
-        free(l);
-        return NULL;
-    }
-    if (vkCreateDescriptorSetLayout(P.device, &s1, NULL, &l->set1) != VK_SUCCESS) {
-        vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
+    l->set = set_layout_get(l->b, n0, l->push);
+    l->set1 = set_layout_get(l->b + n0, n - n0, l->push1);
+    if (!l->set || !l->set1) {
         free(l);
         return NULL;
     }
@@ -1648,8 +1675,6 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
                                      .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, .setLayoutCount = 2,
                                      .pSetLayouts = sets};
     if (vkCreatePipelineLayout(P.device, &pi, NULL, &l->layout) != VK_SUCCESS) {
-        vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
-        vkDestroyDescriptorSetLayout(P.device, l->set1, NULL);
         free(l);
         return NULL;
     }
@@ -1711,6 +1736,16 @@ static Pipe *pipe_find(const void *key, size_t size, uint64_t h) {
     return NULL;
 }
 
+static int pipeline_storage_writes(const VkPipeInfo *info) {
+    if (!info || (info->n_bindings && !info->bindings)) return 1;
+    for (uint32_t i = 0; i < info->n_bindings; i++) {
+        const VkPipeBinding *b = &info->bindings[i];
+        // Storage images remain conservative, including coherent reads.
+        if (b->kind == GFX_RES_IMG || (b->kind == GFX_RES_SSBO && (!b->res || (b->res->flags & 1)))) return 1;
+    }
+    return 0;
+}
+
 // Stores a result (a failed one too, so it is not retried every draw). Caller holds P.lock.
 static Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipeline, const Layout *l, const Bindings *B,
                       VkPipelineBindPoint bp, uint32_t vs_inputs) {
@@ -1728,6 +1763,7 @@ static Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipel
     p->info.push1 = l ? l->push1 : 0;
     p->info.n_sets = l && l->set1 ? 2 : 1;
     if (l) p->info.tpl[0] = l->tpl[0], p->info.tpl[1] = l->tpl[1];
+    p->info.storage_writes = pipeline_storage_writes(&p->info);
     p->lay = l;
     Pipe **head = &pipes[h % PIPE_BUCKETS];
     p->next = *head;
@@ -2850,11 +2886,37 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
     GKey k;
     gkey_fill(s, &k);
     uint64_t h = key_hash(&k, sizeof k);
-    plat_mutex_lock(&P.lock);
+    uint64_t epoch = __atomic_load_n(&ready_epoch, __ATOMIC_ACQUIRE);
+    if (ready_pipes.epoch != epoch) {
+        memset(ready_pipes.slots, 0, sizeof ready_pipes.slots);
+        ready_pipes.epoch = epoch;
+    }
+    Pipe **slot = ready_pipes.slots[h % 256];
+    for (int i = 0; i < 2; i++) {
+        Pipe *p = slot[i];
+        if (!p || p->hash != h || !MX_EQ(p->key, &k, sizeof k)) continue;
+        if (i) slot[1] = slot[0], slot[0] = p;
+        if (info) *info = &p->info;
+        __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
+        return p->info.pipeline;
+    }
+    // Ready entries stay alive until shutdown. Misses and unfinished builds still take the writer lock.
+    plat_mutex_lock_shared(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
+    if (p && !p->building && p->info.pipeline) {
+        VkPipeline ready = p->info.pipeline;
+        slot[1] = slot[0], slot[0] = p;
+        __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
+        plat_mutex_unlock_shared(&P.lock);
+        if (info) *info = &p->info;
+        return ready;
+    }
+    plat_mutex_unlock_shared(&P.lock);
+    plat_mutex_lock(&P.lock);
+    p = pipe_find(&k, sizeof k, h);
     int queued;
     if (p) {
-        if (!p->building) P.stats.hits++;
+        if (!p->building) __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
     } else {
         p = pipe_miss(s, &k, h, async, &queued);
     }
@@ -2867,13 +2929,14 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
     static int draw_build = -1;
     if (draw_build < 0) {
         const char *e = cfg_get("TOTK_GPL_DRAW_BUILD");
-        draw_build = !(e && !strcmp(e, "0"));
+        draw_build = e && *e ? strcmp(e, "0") != 0 : !RT_TARGET_HWAOI || !U.on;
         rt_log("vk_pipeline: a draw that waits for its pipeline %s", !draw_build ? "leaves its libraries to its job"
                : U.on ? "has its libraries built in parallel on the workers, ahead of other jobs"
                       : "builds its libraries itself (TOTK_PIPE_WAIT=draw)");
     }
     double end = wait_ms ? now_ms() + wait_ms : 0;
-    if (p && p->building && P.gpl && !s->gs && !p->info.pipeline && !p->fast_tried && p->lay) {
+    // A driver fast link can block well beyond a draw's budget, even with every shader library ready.
+    if ((draw_build || !RT_TARGET_HWAOI) && p && p->building && P.gpl && !s->gs && !p->info.pipeline && !p->fast_tried && p->lay) {
         int final = 0, build = wait_ms != 0 && draw_build;
         uint64_t p0 = perf_begin(), t0 = qpc();
         if (build && U.on) {
@@ -2913,6 +2976,7 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
     int wait = p && p->building && !p->info.pipeline;
     if (wait) P.stats.pending_skips++;
     VkPipeline pipe = p ? p->info.pipeline : VK_NULL_HANDLE;
+    if (pipe && !p->building) slot[1] = slot[0], slot[0] = p;
     plat_mutex_unlock(&P.lock);
     if (wait) {
         perf_count(PERF_CNT_PIPE_SKIP);
@@ -2970,21 +3034,27 @@ static void warm_builder(void *arg) {
 }
 
 static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]);
+static void lb_state(const uint32_t pr_hist[16], const uint32_t fs_hist[4]);
 
-void vk_pipeline_prewarm(void) {
+static int prewarm_pipelines(int offline) {
     const char *gpu = rt_config()->gpu;
     uint32_t pr_hist[16] = {0}, fs_hist[4] = {0};   // library state of the recorded pipelines (lb_start)
-    if (!A.on || (gpu && !strcmp(gpu, "null"))) return;
-    if (!cfg_bool("TOTK_PIPE_PREBUILD")) {   // prebuild_start logs the off case
+    if (!A.on || (gpu && !strcmp(gpu, "null"))) return 0;
+    if (!offline && !cfg_bool("TOTK_PIPE_PREBUILD")) {   // prebuild_start logs the off case
         if (ensure_init()) lb_start(pr_hist, fs_hist);
-        return;
+        return 0;
     }
     double t0 = now_ms();
     K.warm = 1;
-    if (!ensure_init() || !K.file_n) {
+    if (!ensure_init()) return 0;
+    if (!K.file_n) {
         rt_log("vk_pipeline: prewarm: no pipeline keys (%s)", K.path[0] ? K.path : "<none>");
-        if (P.ready) lb_start(pr_hist, fs_hist);
-        return;
+        if (offline) {
+            const GfxShader *unused;
+            gfx_shader_prewarm(NULL, 0, &unused, (int)plat_cpu_usable(), 4);
+            lb_state(pr_hist, fs_hist);
+        } else lb_start(pr_hist, fs_hist);
+        return 0;
     }
     const KeyRec *r = (const KeyRec *)K.file;
     size_t n = K.file_n, m = 0;
@@ -2992,7 +3062,7 @@ void vk_pipeline_prewarm(void) {
     const GfxShader **sh = calloc(2 * n, sizeof *sh);
     if (!ids || !sh) {
         free(ids), free(sh);
-        return;
+        return 0;
     }
     for (size_t i = 0; i < n; i++) {
         memcpy(ids[m++], r[i].vs, 32);
@@ -3066,7 +3136,13 @@ void vk_pipeline_prewarm(void) {
     free(K.file);
     K.file = NULL;
     plat_mutex_unlock(&P.lock);
-    lb_start(pr_hist, fs_hist);
+    if (offline) lb_state(pr_hist, fs_hist);
+    else lb_start(pr_hist, fs_hist);
+    return K.built + known != 0;
+}
+
+void vk_pipeline_prewarm(void) {
+    prewarm_pipelines(0);
 }
 
 // ensure_init's hook: without a prewarm (TOTK_PIPE_PREBUILD=0, or the device came up first elsewhere) the records
@@ -3167,7 +3243,7 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
         plat_mutex_lock(&P.lock);
         p = pipe_find(&k, sizeof k, h);
         if (p) {
-            P.stats.hits++;
+            __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
             plat_mutex_unlock(&P.lock);
             break;
         }
@@ -3181,7 +3257,7 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
         plat_mutex_lock(&P.lock);
         p = pipe_find(&k, sizeof k, h);
         if (p) {
-            P.stats.hits++;
+            __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
             plat_mutex_unlock(&P.lock);
             break;
         }
@@ -3198,7 +3274,7 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
             if (!pipe) why = "pipeline creation failed";
             else if ((p = pipe_find(&k, sizeof k, h))) {   // built elsewhere meanwhile
                 vkDestroyPipeline(P.device, pipe, NULL);
-                P.stats.hits++;
+                __atomic_fetch_add(&pipe_hits, 1, __ATOMIC_RELAXED);
             }
         }
         if (!p) {
@@ -3637,21 +3713,14 @@ static void lb_warm_worker(void *arg) {
     }
 }
 
-// Preparation: every variant of <dir>/shader-prepared.bin on every core at normal priority.
-static void lb_warm_prepared(const char *dir) {
-    char path[PLAT_PATH_MAX * 2 + 32];
-    snprintf(path, sizeof path, "%s/shader-prepared.bin", dir);
-    uint64_t size = 0;
-    uint8_t *f = plat_file_read(path, &size);
-    size_t n = f && size >= 16 ? (size_t)(size - 16) / 36 : 0;
-    LB.e = n ? calloc(n, sizeof *LB.e) : NULL;
-    for (size_t i = 0; LB.e && i < n; i++)
-        memcpy(LB.e[i].iid, f + 16 + 36 * i + 4, 32), LB.e[i].stage = f[16 + 36 * i], LB.e[i].prio = f[16 + 36 * i + 1];
-    free(f);
-    if (!LB.e) return;
+// Offline preparation: recorded and prepared variants on every core at normal priority.
+static int lb_warm_variants(void) {
+    size_t n = gfx_shader_warm_list(&LB.e);
+    if (!n) {
+        free(LB.e), LB.e = NULL;
+        return 0;
+    }
     LB.n = n, LB.idle = 0, LB.t0 = now_ms();
-    static const uint32_t no_pr[16], no_fs[4];
-    lb_state(no_pr, no_fs);
     int cpus = (int)plat_cpu_usable(), k = 0;
     PlatThread *t[64];
     for (int i = 0; i < cpus && i < 64; i++)
@@ -3660,11 +3729,8 @@ static void lb_warm_prepared(const char *dir) {
     for (int i = 0; i < k; i++) plat_thread_join(t[i]);
     lb_report("preparation done");
     // with gpl off only compute variants are built: say so, rather than count the skipped ones as built
-    if (LB.nolib)
-        printf("prepare-shaders: %zu variants on %d threads in %.0f ms, %llu vertex/fragment variants skipped (graphics "
-               "pipeline library off, they build at their first draw)\n", n, k, now_ms() - LB.t0, (unsigned long long)LB.nolib);
-    else
-        printf("prepare-shaders: %zu variants built into the driver cache on %d threads in %.0f ms\n", n, k, now_ms() - LB.t0);
+    free(LB.e), LB.e = NULL;
+    return LB.warmed[0] || LB.warmed[1] || LB.warmed[2];
     free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0;
 }
 
@@ -3672,6 +3738,8 @@ static void lb_warm_prepared(const char *dir) {
 // cache key), the seed next to totk.exe is translated on every core, then every prepared variant's stage library or
 // compute pipeline is built once into the driver's disk cache (lb_warm_prepared). No game runs.
 int vk_pipeline_prepare_shaders(void) {
+    A.on = 1;
+    K.warm = 1;
     if (!ensure_init()) {
         fprintf(stderr, "prepare-shaders: no Vulkan device\n");
         return 1;
@@ -3685,83 +3753,117 @@ int vk_pipeline_prepare_shaders(void) {
     const char *pe = cfg_get("TOTK_PREWARM_XLATE");   // no fixed default: half the CPUs, at most 16, when unset
     int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
     int rc = gfx_shader_prepare_seed(dir, cpus, procs < 1 ? 1 : procs);
-    if (!rc) lb_warm_prepared(dir);
+    if (!rc) {
+        lb_state((const uint32_t[16]){0}, (const uint32_t[4]){0});
+        lb_warm_variants();
+        if (!vk_pipeline_save()) return 1;
+    }
     return rc;
 }
 
-// totk.exe --warm-shaders: every variant of shader-prepared.bin built into the driver's disk cache again from the shader
-// cache, without translating the seed. The AMD cache is keyed to the exe path (a relink keeps it: 29,587 variants in
-// 1.8 s) and holds a limited amount: preparing another build dir evicted this one's libraries, and a library a draw
-// needed then took 40-220 ms in play instead of 0.2 ms. Seconds when the libraries are still there.
+// Warm the local records without starting the guest or requiring a separate shader seed.
 int vk_pipeline_warm_shaders(void) {
-    if (!ensure_init()) {
+    A.on = 1;
+    int warmed = prewarm_pipelines(1);
+    if (!P.ready) {
         fprintf(stderr, "warm-shaders: no Vulkan device\n");
         return 1;
     }
-    char dir[PLAT_PATH_MAX * 2];
-    snprintf(dir, sizeof dir, "%s", P.cache_path);
-    char *cut = plat_last_sep(dir);
-    if (!cut) return 1;
-    *cut = 0;
-    char prp[PLAT_PATH_MAX * 2 + 32];
-    snprintf(prp, sizeof prp, "%s/shader-prepared.bin", dir);
-    if (!plat_file_exists(prp)) {
-        fprintf(stderr, "warm-shaders: no %s (tools/prepare_shaders.py writes it)\n", prp);
+    int variants = lb_warm_variants();
+    if (!variants && !warmed) {
+        fprintf(stderr, "warm-shaders: no usable pipeline recordings. Play first to collect shaders, or check errors above.\n");
         return 1;
     }
-    lb_warm_prepared(dir);
+    if (!vk_pipeline_save()) return 1;
+    printf("warm-shaders: saved %s\n", P.cache_path);
     return 0;
 }
 
 // ---- dynamic state
 
-void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
+static int vertex_input_same(const VkPipeState *s, const VkPipeState *p) {
+    if (!p || !p->vs || memcmp(s->vattr, p->vattr, sizeof s->vattr) ||
+        memcmp(s->vstream, p->vstream, sizeof s->vstream)) return 0;
+    if (p->vs == s->vs) return 1;
+    GfxShaderIo current[32], previous[32];
+    uint32_t used = gfx_shader_inputs(s->vs, current);
+    if (used != gfx_shader_inputs(p->vs, previous)) return 0;
+    for (uint32_t mask = used; mask; mask &= mask - 1) {
+        int location = __builtin_ctz(mask);
+        va_st attr = {0};
+        if (location < 16) memcpy(&attr, &s->vattr[location], sizeof attr);
+        if ((!attr.fmt || attr.stream >= 16 || vk_vertex_format((int)attr.fmt, NULL) == VK_FORMAT_UNDEFINED) &&
+            zero_format(current[location].type) != zero_format(previous[location].type)) return 0;
+    }
+    return 1;
+}
+
+// A previous state is valid only within this command buffer and its replay pipelines' shared dynamic-state set.
+void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s, const VkPipeState *p) {
     if (!ensure_init()) return;
     const poly_st *pl = &s->poly;
     const ds_st *d = &s->ds;
     // The front face maps unchanged: TOTK sets the upper-left window origin, and the y-flipped viewport (y_flip) puts
     // NDC +y at row 0 as NVN does, so the framebuffer winding Vulkan tests is the one NVN tests (MacNativeGames passes
     // it to Metal unchanged; LAS Recomp exec.c mirrors it only for the lower-left origin).
-    int front_cw = pl->front == NVN_FRONT_FACE_CW;
-    vkCmdSetCullMode(cb, (VkCullModeFlags)(pl->cull & 3));   // NVN_FACE_* has VkCullModeFlagBits' values
-    vkCmdSetFrontFace(cb, front_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-    vkCmdSetPrimitiveTopology(cb, vk_pipeline_topology(s->prim));
-    vkCmdSetDepthTestEnable(cb, d->dt);
-    vkCmdSetDepthWriteEnable(cb, d->dw);
-    vkCmdSetDepthCompareOp(cb, compare_op(d->df));
-    vkCmdSetStencilTestEnable(cb, d->st);
-    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d->fail_f), stencil_op(d->zpass_f), stencil_op(d->zfail_f),
-                      compare_op(d->sf_f));
-    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, stencil_op(d->fail_b), stencil_op(d->zpass_b), stencil_op(d->zfail_b),
-                      compare_op(d->sf_b));
-    // NVN_POLYGON_OFFSET_ENABLE_* bit of the polygon mode in use: point 1, line 2, fill 4
-    unsigned mode = pl->mode <= NVN_POLYGON_MODE_FILL ? pl->mode : NVN_POLYGON_MODE_FILL;
-    vkCmdSetDepthBiasEnable(cb, (pl->offset_en >> mode & 1) != 0);
-    vkCmdSetRasterizerDiscardEnable(cb, s->raster_discard != 0);
-    vkCmdSetPrimitiveRestartEnable(cb, s->prim_restart != 0);
-    if (P.dyn_vi && s->vs) {
+    if (!p || (pl->cull & 3) != (p->poly.cull & 3))
+        vkCmdSetCullMode(cb, (VkCullModeFlags)(pl->cull & 3));   // NVN_FACE_* has VkCullModeFlagBits' values
+    if (!p || pl->front != p->poly.front)
+        vkCmdSetFrontFace(cb, pl->front == NVN_FRONT_FACE_CW ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    if (!p || s->prim != p->prim) vkCmdSetPrimitiveTopology(cb, vk_pipeline_topology(s->prim));
+    if (!p || d->dt != p->ds.dt) vkCmdSetDepthTestEnable(cb, d->dt);
+    if (!p || d->dw != p->ds.dw) vkCmdSetDepthWriteEnable(cb, d->dw);
+    if (!p || d->df != p->ds.df) vkCmdSetDepthCompareOp(cb, compare_op(d->df));
+    if (!p || d->st != p->ds.st) vkCmdSetStencilTestEnable(cb, d->st);
+    if (!p || d->fail_f != p->ds.fail_f || d->zpass_f != p->ds.zpass_f || d->zfail_f != p->ds.zfail_f || d->sf_f != p->ds.sf_f)
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d->fail_f), stencil_op(d->zpass_f), stencil_op(d->zfail_f),
+                          compare_op(d->sf_f));
+    if (!p || d->fail_b != p->ds.fail_b || d->zpass_b != p->ds.zpass_b || d->zfail_b != p->ds.zfail_b || d->sf_b != p->ds.sf_b)
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, stencil_op(d->fail_b), stencil_op(d->zpass_b), stencil_op(d->zfail_b),
+                          compare_op(d->sf_b));
+    if (!p || pl->mode != p->poly.mode || pl->offset_en != p->poly.offset_en) {
+        // NVN_POLYGON_OFFSET_ENABLE_* bit for the polygon mode: point 1, line 2, fill 4.
+        unsigned mode = pl->mode <= NVN_POLYGON_MODE_FILL ? pl->mode : NVN_POLYGON_MODE_FILL;
+        vkCmdSetDepthBiasEnable(cb, (pl->offset_en >> mode & 1) != 0);
+    }
+    if (!p || s->raster_discard != p->raster_discard) vkCmdSetRasterizerDiscardEnable(cb, s->raster_discard != 0);
+    if (!p || s->prim_restart != p->prim_restart) vkCmdSetPrimitiveRestartEnable(cb, s->prim_restart != 0);
+    if (P.dyn_vi && s->vs && !vertex_input_same(s, p)) {
         VtxInput v;
         vertex_input(s, &v);
         rec_vertex_input(P.set_vi, cb, v.n_bind, v.b, v.n_attr, v.a);
     }
-    if (P.dyn_clamp) rec_bool(P.set_clamp, cb, s->depth_clamp != 0);
-    if (P.dyn_poly) rec_polygon_mode(P.set_poly, cb, polygon_mode(pl->mode));
-    if (P.dyn_a2c) rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, s->ms.a2c != 0);   // the same signature
+    if (P.dyn_clamp && (!p || s->depth_clamp != p->depth_clamp)) rec_bool(P.set_clamp, cb, s->depth_clamp != 0);
+    if (P.dyn_poly && (!p || pl->mode != p->poly.mode)) rec_polygon_mode(P.set_poly, cb, polygon_mode(pl->mode));
+    if (P.dyn_a2c && (!p || s->ms.a2c != p->ms.a2c))
+        rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, s->ms.a2c != 0);   // the same signature
     int n = target_count(s);
     if (!n) return;
-    VkBool32 en[8];
-    VkColorBlendEquationEXT eq[8];
-    VkColorComponentFlags wm[8];
-    for (int i = 0; i < n; i++) {
-        const blend_st *b = &s->blend[i];
-        en[i] = (s->color.blend_en >> i & 1) && blendable(target_format(s->color_fmt[i], NULL, NULL));
-        eq[i] = (VkColorBlendEquationEXT){blend_factor(b->src_rgb), blend_factor(b->dst_rgb), blend_op(b->eq_rgb),
-                                          blend_factor(b->src_a), blend_factor(b->dst_a), blend_op(b->eq_a)};
-        wm[i] = target_wmask(s, i);
+    int count_changed = !p || n != target_count(p);
+    int formats_changed = !p || memcmp(s->color_fmt, p->color_fmt, sizeof s->color_fmt);
+    int blend_changed = !p || memcmp(s->blend, p->blend, sizeof s->blend);
+    int enables_changed = !p || s->color.blend_en != p->color.blend_en;
+    if (P.dyn_blend_en && (count_changed || formats_changed || enables_changed)) {
+        VkBool32 en[8];
+        for (int i = 0; i < n; i++)
+            en[i] = (s->color.blend_en >> i & 1) && blendable(target_format(s->color_fmt[i], NULL, NULL));
+        rec_blend_enable(P.set_blend_en, cb, 0, (uint32_t)n, en);
     }
-    if (P.dyn_blend_en) rec_blend_enable(P.set_blend_en, cb, 0, (uint32_t)n, en);
-    if (P.dyn_blend_eq) rec_blend_equation(P.set_blend_eq, cb, 0, (uint32_t)n, eq);
-    if (P.dyn_wmask) rec_write_mask(P.set_wmask, cb, 0, (uint32_t)n, wm);
+    if (P.dyn_blend_eq && (count_changed || blend_changed)) {
+        VkColorBlendEquationEXT eq[8];
+        for (int i = 0; i < n; i++) {
+            const blend_st *b = &s->blend[i];
+            eq[i] = (VkColorBlendEquationEXT){blend_factor(b->src_rgb), blend_factor(b->dst_rgb), blend_op(b->eq_rgb),
+                                              blend_factor(b->src_a), blend_factor(b->dst_a), blend_op(b->eq_a)};
+        }
+        rec_blend_equation(P.set_blend_eq, cb, 0, (uint32_t)n, eq);
+    }
+    if (P.dyn_wmask && (count_changed || s->chmask.mask != p->chmask.mask || s->fs != p->fs ||
+                        (P.f_dual_src && (formats_changed || enables_changed || blend_changed)))) {
+        VkColorComponentFlags wm[8];
+        for (int i = 0; i < n; i++) wm[i] = target_wmask(s, i);
+        rec_write_mask(P.set_wmask, cb, 0, (uint32_t)n, wm);
+    }
 }
 
 // ---- statistics, persistence, teardown
@@ -3769,12 +3871,13 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
 void vk_pipeline_stats(VkPipeStats *s) {
     plat_mutex_lock_shared(&P.lock);
     *s = P.stats;
+    s->hits = __atomic_load_n(&pipe_hits, __ATOMIC_RELAXED);
     plat_mutex_unlock_shared(&P.lock);
 }
 
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
-void vk_pipeline_save(void) {
+int vk_pipeline_save(void) {
     if (P.ready) keys_flush();
     if (P.ready && P.gpl) {
         rt_log("vk_pipeline: gpl: %llu fast links (%llu by workers; avg %.2f ms, max %.2f ms, %llu failed), %llu draws "
@@ -3800,22 +3903,25 @@ void vk_pipeline_save(void) {
                    (unsigned long long)P.g.pre_used[LIB_FS], (unsigned long long)LB.cs_draw);
     }
     gfx_shader_record_flush(1);
-    if (!P.ready || !P.cache || !P.cache_path[0]) return;
+    if (!P.ready || !P.cache || !P.cache_path[0]) return 0;
     // Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy and the file write (about
     // 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each 20 s autosave.
     plat_mutex_lock(&save_lock);
     if (!P.cache) {   // vk_pipeline_shutdown destroyed it
         plat_mutex_unlock(&save_lock);
-        return;
+        return 0;
     }
     size_t size = 0;
     void *data = NULL;
+    int saved = 0;
     if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
         vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        saved = plat_file_write_atomic(P.cache_path, data, size);
     }
+    if (!saved) rt_log("vk_pipeline: cannot save %s", P.cache_path);
     free(data);
     plat_mutex_unlock(&save_lock);
+    return saved;
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
@@ -3877,17 +3983,23 @@ void vk_pipeline_shutdown(void) {
             vkDestroyPipelineLayout(P.device, l->layout, NULL);
             for (int h = 0; h < 2; h++)
                 if (l->half[h]) vkDestroyPipelineLayout(P.device, l->half[h], NULL);
-            vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
-            if (l->set1) vkDestroyDescriptorSetLayout(P.device, l->set1, NULL);
             free(l);
         }
         layouts[i] = NULL;
+        for (SetLayout *s = set_layouts[i], *next; s; s = next) {
+            next = s->next;
+            vkDestroyDescriptorSetLayout(P.device, s->handle, NULL);
+            free(s);
+        }
+        set_layouts[i] = NULL;
     }
     plat_mutex_lock(&save_lock);   // not while the autosave thread copies it
     if (P.cache) vkDestroyPipelineCache(P.device, P.cache, NULL);
     P.cache = VK_NULL_HANDLE;
     plat_mutex_unlock(&save_lock);
     memset(&P.stats, 0, sizeof P.stats);
+    __atomic_store_n(&pipe_hits, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ready_epoch, 1, __ATOMIC_RELEASE);
     plat_xchg32(&P.ready, 0);
     plat_mutex_unlock(&P.lock);
 }
@@ -4032,7 +4144,7 @@ static int selftest_record(const VkPipeState *s, VkPipeline pipe) {
                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(cb, &bi);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vk_pipeline_set_dynamic(cb, s);
+        vk_pipeline_set_dynamic(cb, s, NULL);
         ok = vkEndCommandBuffer(cb) == VK_SUCCESS;
     }
     vkDestroyCommandPool(c->device, pool, NULL);

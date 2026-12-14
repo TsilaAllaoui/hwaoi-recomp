@@ -273,6 +273,7 @@ static void wake_sync_waiters(void) {
 // waker's signal finds nobody asleep. Off with fewer than 6 usable logical processors, where the poll would take a CPU
 // that a running thread needs; TOTK_KSPIN_US=0 turns it off. Ported from totk-pc-recomp 2d92565.
 static int64_t g_kspin_ns = -1;
+static unsigned g_kspin_limit, g_kspinning;   // under G
 
 static uint64_t kspin_ns(void) {
     int64_t v = __atomic_load_n(&g_kspin_ns, __ATOMIC_RELAXED);
@@ -280,15 +281,19 @@ static uint64_t kspin_ns(void) {
         long long us = cfg_int("TOTK_KSPIN_US");
         uint32_t cpus = plat_cpu_usable();
         v = us <= 0 || cpus < 6 ? 0 : us * 1000;
+        // Reserve processors for the running guest cores and the renderer during a burst of waits.
+        g_kspin_limit = cpus > NCORE + 2 ? cpus - NCORE - 2 : 1;
         __atomic_store_n(&g_kspin_ns, v, __ATOMIC_RELAXED);
-        rt_log("kernel: waits poll %lld us before they sleep (TOTK_KSPIN_US, %u logical processors)",
-               (long long)(v / 1000), cpus);
+        rt_log("kernel: waits poll %lld us before they sleep (TOTK_KSPIN_US, up to %u pollers on %u logical processors)",
+               (long long)(v / 1000), v ? g_kspin_limit : 0, cpus);
     }
     return (uint64_t)v;
 }
 
 // Holding G: releases it and polls *p until it reaches at_least or ns pass, then takes G again. 1 if it was reached.
 static int kspin(const int *p, int at_least, uint64_t ns) {
+    if (g_kspinning >= g_kspin_limit) return 0;
+    g_kspinning++;
     uint64_t end = kern_now_ns() + ns;
     int ok = 0;
     unlock();
@@ -297,6 +302,7 @@ static int kspin(const int *p, int at_least, uint64_t ns) {
         if (!(i & 31) && kern_now_ns() >= end) break;
     }
     lock();
+    g_kspinning--;
     return ok;
 }
 
@@ -2301,8 +2307,7 @@ static uint32_t se_find(uint64_t ev) {
     return wh;
 }
 
-void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
-    if (se_find(ev)) return;
+static void se_create(Cpu *c, uint64_t ev, int autoclear) {
     if (!tcur || !c) rt_fatal("kern_bind_system_event(%#llx) on a host thread", (unsigned long long)ev);
     static uint64_t create, getw;
     if (!create) {
@@ -2314,11 +2319,20 @@ void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
     if (r) rt_fatal("kern_bind_system_event: CreateSystemEvent(%#llx) failed %#x", (unsigned long long)ev, r);
     uint32_t wh = (uint32_t)rt_call(c, getw, 1, ev);
     plat_mutex_lock(&g_se_lock);
-    if (g_nse == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
-    g_se[g_nse].ev = ev;
-    g_se[g_nse++].wh = wh;
+    int i = 0;
+    while (i < g_nse && g_se[i].ev != ev) i++;
+    if (i == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
+    if (i == g_nse) g_nse++;
+    g_se[i].ev = ev;
+    g_se[i].wh = wh;
     plat_mutex_unlock(&g_se_lock);
 }
+
+void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
+    if (!se_find(ev)) se_create(c, ev, autoclear);
+}
+
+void kern_rebind_system_event(Cpu *c, uint64_t ev, int autoclear) { se_create(c, ev, autoclear); }
 
 // An event not bound yet is bound on the spot with manual clear, which needs a guest thread.
 void kern_signal_system_event(uint64_t ev) {

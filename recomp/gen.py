@@ -609,7 +609,10 @@ def pick_jobs(requested):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument('--exefs', type=Path, required=True)
+    inputs = ap.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--exefs', type=Path)
+    inputs.add_argument('--nup', type=Path)
+    ap.add_argument('--update-nup', type=Path)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--modules', default='main,subsdk0,sdk')
     ap.add_argument('--jobs', type=int, help='emit workers (default: by free memory and CPU count)')
@@ -628,21 +631,28 @@ def main():
     opts = {'reg_locals': args.reg_locals, 'callee_saved': not args.no_callee_saved_trust}
 
     t0 = time.perf_counter()
-    mods = layout(args.exefs)
+    if args.nup:
+        from hwaoi import nup_exefs
+        exefs = nup_exefs(args.nup, args.update_nup)
+    else:
+        if args.update_nup:
+            ap.error('--update-nup requires --nup')
+        exefs = args.exefs
+    mods = layout(exefs)
     write_layout(mods, args.out)
     table = patches.load(args.patches, mods) if args.patches else patches.Table()
     write_if_changed(args.out / 'patches.h', patches.header_text(table, GENERATED_MARKER))
     want = args.modules.split(',')
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
-        raise SystemExit(f'not in {args.exefs}: {", ".join(sorted(unknown))}')
+        raise SystemExit(f'not in ExeFS: {", ".join(sorted(unknown))}')
 
     paths, starts_abs, info, tasks = {}, {}, {}, []
     for name, base, _ in mods:
         if name not in want:
             continue
         t = time.perf_counter()
-        path = args.exefs / name
+        path = exefs[name] if args.nup else exefs / name
         mod = Module(name, path, base, 'c')
         patches.check(table, mod, name)
         starts, dstats = discover(mod)
@@ -656,7 +666,7 @@ def main():
         for number, (i0, i1) in enumerate(chunks):
             fns = list(zip(abs_starts[i0:i1].tolist(), ends[i0:i1].tolist()))
             tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns)))
-        paths[name] = (str(path), base)
+        paths[name] = (path, base)
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
                       'chunks': len(chunks), 'discover': dstats, 'discover_seconds': time.perf_counter() - t,

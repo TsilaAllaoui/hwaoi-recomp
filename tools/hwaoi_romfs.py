@@ -1,9 +1,9 @@
 """Prepare a read-only NUP-backed RomFS: raw extents stay in the original NUP.
 
-Only compressed selected files (and every file of a separate update NUP) are written to cache.bin. Runtime addresses
+In cache mode, only compressed files (and every file of a separate update NUP) are written to cache.bin. Runtime addresses
 describe a virtual concatenation [original NUP][cache.bin], not a physical image.
 Compressed payloads are verified here; all payloads are verified on first open by
-the runtime. The original NUP is never changed and no loose resource tree is made.
+the runtime. Direct mode indexes the original game and optional update NUP and decodes compressed entries in memory.
 """
 from __future__ import annotations
 import contextlib
@@ -13,10 +13,12 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import tempfile
 import time
-from hwrecomp.nup import Nup, ABSENT, require
+from hwrecomp.nup import Nup, NupFile, ABSENT, require
 
 STORAGE = "nup-cache-v1"
+DIRECT_STORAGE = "nup-direct-v1"
 
 
 def romfs_inventory(files):
@@ -155,7 +157,29 @@ def verified_game(archive, expected, update_archive=None):
 
 def nup_identity(archive):
     return {"path": str(archive.path), "size": archive.file_size, "header_sha256": archive.header_sha256,
-            "toc_sha256": archive.toc_sha256}
+            "toc_sha256": archive.toc_sha256, "toc_offset": 0x80, "toc_size": archive.toc_size}
+
+
+@contextlib.contextmanager
+def nup_inputs(game, update):
+    with Nup(game) as archive, (Nup(update) if update else contextlib.nullcontext()) as extra:
+        require(extra is None or extra.path != archive.path, "The update NUP must be a different file from the game NUP")
+        yield archive, extra
+
+
+def nup_exefs(game, update, expected):
+    with nup_inputs(game, update) as (archive, extra):
+        _, exefs, _ = verified_game(archive, expected, extra)
+        return {name: NupFile(source.path, member) for name, (source, member) in exefs.items()}
+
+
+def direct_extent(member, base, name):
+    row = {"offset": base + member.offset, "size": member.size}
+    if member.codec:
+        require(max(member.size, member.stored_size) <= Nup.MAX_MEMBER,
+                f"Compressed NUP member exceeds the direct-read limit: {name}")
+        row["stored_size"] = member.stored_size
+    return row
 
 
 def _copy_raw(archive, member, cache, cache_hash, chunk=8 << 20):
@@ -171,33 +195,42 @@ def _copy_raw(archive, member, cache, cache_hash, chunk=8 << 20):
     require(digest.hexdigest() == member.sha256, f"update member SHA-256 mismatch: {member.name}")
 
 
-def prepare(nup_path, output, expected, reserve_bytes=8 << 30, update_path=None):
+def prepare(nup_path, output, expected, reserve_bytes=8 << 30, update_path=None, *, direct=False):
     """Raw game-NUP members stay in place; compressed members and every update-NUP member go to cache.bin.
 
-    The runtime reads [game NUP][cache.bin] only, so a separate update NUP is needed for preparation, not for play.
+    Direct mode records extents in [game NUP][update NUP] and writes only the index.
     """
     output = Path(output).resolve()
-    require(not output.exists(), "RomFS output exists; choose a new directory")
+    if output.exists():
+        index = output / "index.json"
+        require(direct and (not any(output.iterdir()) or
+                (index.is_file() and json.loads(index.read_text(encoding="utf-8")).get("storage") == DIRECT_STORAGE)),
+                "RomFS output exists; choose a new directory")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with Nup(nup_path) as archive, (Nup(update_path) if update_path else contextlib.nullcontext()) as update:
-        require(update is None or update.path != archive.path, "The update NUP must be a different file from the game NUP")
+    with nup_inputs(nup_path, update_path) as (archive, update):
         before = [a.path.stat() for a in (archive, update) if a is not None]
         chosen, exefs, files = verified_game(archive, expected, update)
         actual = {name: member.sha256 for name, (_, member) in exefs.items()}
-        cached = lambda a, m: a is not archive or m.codec == 1
+        bases = {archive: 0, update: archive.file_size}
+        cached = lambda a, m: not direct and (a is not archive or m.codec == 1)
         unique = {(id(a), m.offset, m.stored_size, m.sha256): m for _, a, m in files if cached(a, m)}
         estimated = sum((m.size + 15) & ~15 for m in unique.values())
-        require(shutil.disk_usage(output.parent).free >= estimated + reserve_bytes,
+        require(direct or shutil.disk_usage(output.parent).free >= estimated + reserve_bytes,
                 f"RomFS cache needs {estimated} bytes plus {reserve_bytes} bytes free headroom")
-        output.mkdir()
+        output.mkdir(exist_ok=direct)
         marker = output / "preparation.json"
-        marker.write_text(json.dumps({"status": "incomplete", "source": str(archive.path)}), encoding="utf-8")
+        if not direct:
+            marker.write_text(json.dumps({"status": "incomplete", "source": str(archive.path)}), encoding="utf-8")
         entries, locations, offset, verified = [], {}, 0, 0
         cache_hash = hashlib.sha256()
         t0 = time.monotonic()
         # A failed preparation leaves only an explicitly incomplete, fresh output.
-        with (output / "cache.bin.part").open("xb") as cache:
+        with (contextlib.nullcontext() if direct else (output / "cache.bin.part").open("xb")) as cache:
             for i, (name, a, member) in enumerate(files):
+                if direct:
+                    entries.append({"path": name, **direct_extent(member, bases[a], name),
+                                    "sha256": member.sha256, "storage": "nup"})
+                    continue
                 if not cached(a, member):
                     virtual_offset = member.offset
                 else:
@@ -222,32 +255,42 @@ def prepare(nup_path, output, expected, reserve_bytes=8 << 30, update_path=None)
                                 "sha256": member.sha256, "storage": "cache" if cached(a, member) else "nup"})
                 if i % 200 == 0 or i + 1 == len(files):
                     print(f"RomFS {i + 1}/{len(files)}, cache {offset / 2**30:.2f} GiB, {time.monotonic()-t0:.1f}s", flush=True)
-            cache.flush()
-            os.fsync(cache.fileno())
+            if cache is not None:
+                cache.flush()
+                os.fsync(cache.fileno())
         after = [a.path.stat() for a in (archive, update) if a is not None]
         require([(s.st_size, s.st_mtime_ns) for s in before] == [(s.st_size, s.st_mtime_ns) for s in after],
                 "source NUP changed during preparation")
-        with archive.path.open("rb") as stream:
-            header = stream.read(0x80)
-        toc_offset, toc_size = struct.unpack_from("<QQ", header, 8)
-        manifest = {"status": "pass", "storage": STORAGE,
-                    "source": "validated NUP tables; raw payload hashes checked lazily on first runtime open",
+        storage = DIRECT_STORAGE if direct else STORAGE
+        manifest = {"status": "pass", "storage": storage,
+                    "source": "validated NUP tables; payload hashes checked by the runtime",
                     "title_id": expected["title_id"], "ncm_version": expected["ncm_version"],
                     "exefs_sha256": actual, "nup_path": str(archive.path), "nup_size": archive.file_size,
                     "romfs_inventory": expected["romfs_inventory"],
                     "nup_header_sha256": archive.header_sha256, "nup_toc_sha256": archive.toc_sha256,
-                    "nup_toc_offset": toc_offset, "nup_toc_size": toc_size,
+                    "nup_toc_offset": 0x80, "nup_toc_size": archive.toc_size,
                     "cache_size": offset, "cache_sha256": cache_hash.hexdigest(),
                     "romfs_size": archive.file_size + offset, "romfs_sha256": "",
                     "files": entries, "selected_packages": [p.index for a, p in chosen if a is archive],
                     "compressed_extents_verified": verified, "raw_payload_verification": "runtime-first-open"}
         if update is not None:
             manifest["update_nup"] = {**nup_identity(update), "selected_packages": [p.index for a, p in chosen if a is update]}
-        (output / "cache.bin.part").rename(output / "cache.bin")
-        pending = output / "index.json.part"
-        pending.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        pending.rename(output / "index.json")
-        marker.write_text(json.dumps({"status": "complete", "files": len(files), "cache_bytes": offset}), encoding="utf-8")
+        if direct:
+            manifest["romfs_size"] += update.file_size if update is not None else 0
+            manifest["exefs"] = {name: direct_extent(member, bases[source], name)
+                                 for name, (source, member) in exefs.items()}
+        if not direct:
+            (output / "cache.bin.part").rename(output / "cache.bin")
+        index = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(index)
+        try:
+            pending.replace(output / "index.json")
+        finally:
+            pending.unlink(missing_ok=True)
+        if not direct:
+            marker.write_text(json.dumps({"status": "complete", "files": len(files), "cache_bytes": offset}), encoding="utf-8")
         return {"directory": str(output), "files": len(files), "cache_bytes": offset,
-                "raw_bytes_not_copied": sum(m.size for _, a, m in files if not cached(a, m)),
-                "verification": manifest["source"], "storage": STORAGE}
+                "raw_bytes_not_copied": sum(m.size for _, a, m in files if not m.codec and not cached(a, m)),
+                "verification": manifest["source"], "storage": storage}

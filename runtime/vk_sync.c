@@ -11,6 +11,7 @@
 // Side effects written after GPU completion, as MacNativeGames does: games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c:7-9
 // (https://github.com/ly05010419/MacNativeGames @ b75be8cfa704df3701e86130c8ced268e79d6b11, MIT, Copyright (c) 2026
 // jhaizhou; origin d2r-mobile).
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "fps_profile.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -25,7 +27,7 @@
 #define WEAK __attribute__((weak))
 
 typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } Pending;
-typedef struct { VkCommandBuffer cb; uint64_t fence; } CmdSlot;   // reusable once the timeline reached fence
+typedef struct { VkCommandBuffer cb; uint64_t fence; int next; } CmdSlot;
 
 static PlatMutex start_lock = PLAT_MUTEX_INIT;
 static int started;
@@ -35,7 +37,10 @@ static PlatThread *completion_thread;
 static PlatMutex sub_lock = PLAT_MUTEX_INIT;
 static VkCommandPool cmd_pool;
 static CmdSlot *slots;
-static int nslots;
+static int nslots, slot_cap;
+static int slot_free = -1, slot_head = -1, slot_tail = -1;
+static uint64_t slot_probe_fence;
+static uint64_t gpu_reached;   // published before completion callbacks, which may block
 static int cur_slot;          // the slot vk_sync_submit records into now (an index: take_slot may move slots)
 static uint64_t cur_fence;    // the value of the submission being recorded
 
@@ -111,10 +116,10 @@ typedef struct {
 } PartNote;
 static PartNote note;   // the part being recorded (sub_lock, like ts_cur)
 
-int vk_sync_noting(void) { return ts_cur >= 0; }
+int vk_sync_noting(void) { return ts_cur >= 0 && (!fps_profile_on || (rt_trace & RT_TRACE_PERF)); }
 
 static void note_push(NoteArg e) {
-    if (ts_cur < 0 || note.nargs >= NOTE_ARGS) return;
+    if (!vk_sync_noting() || note.nargs >= NOTE_ARGS) return;
     if (note.nargs == note.cap) {
         uint32_t cap = note.cap ? 2 * note.cap : 256;
         NoteArg *p = realloc(note.args, cap * sizeof *p);
@@ -131,7 +136,7 @@ void vk_sync_note_write(uint64_t addr, uint64_t size, uint64_t stage) {
 }
 
 void vk_sync_note(int kind, uint64_t a, uint64_t b, uint64_t work) {
-    if (ts_cur < 0) return;
+    if (!vk_sync_noting()) return;
     note.last_a = a, note.last_b = b;
     if (kind == 0) note.draws++;
     else if (kind == 1) note.draws_ind++;
@@ -144,6 +149,7 @@ void vk_sync_note(int kind, uint64_t a, uint64_t b, uint64_t work) {
 }
 
 typedef struct { uint32_t pair, noted; uint64_t fence; PartNote note; } TsRead;
+static TsRead ts_reads[TS_PAIRS];
 
 static void slow_part(const TsRead *t, double ms) {
     static double slow_ms = -1;
@@ -199,23 +205,27 @@ static void ts_read_cb(void *arg) {   // completion thread, in submission order
     TsRead *t = arg;
     VkCtx *c = vk_ctx();
     uint64_t v[2];
+    int timed = 0;
     if (vkGetQueryPoolResults(c->device, ts_pool, 2 * t->pair, 2, sizeof v, v, sizeof v[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         uint64_t s = v[0] & ts_mask, e = v[1] & ts_mask;
         if (e >= s) {
             slow_part(t, (double)(e - s) * ts_period / 1e6);
             uint64_t from = s > ts_last_end ? s : ts_last_end;
+            uint64_t ns = 0;
             if (e > from) {
-                int64_t ns = (int64_t)((double)(e - from) * ts_period);
-                plat_add64(&ts_busy_ns, ns);
-                perf_gpu_busy((uint64_t)ns);
+                ns = (uint64_t)((double)(e - from) * ts_period);
+                plat_add64(&ts_busy_ns, (int64_t)ns);
+                perf_gpu_busy(ns);
             }
             if (e > ts_last_end) ts_last_end = e;
             plat_inc64(&ts_parts);
+            if (fps_profile_on) fps_profile_add(FPS_GPU_GAME, ns, 0);
+            timed = 1;
         } else plat_inc64(&ts_missed);   // the counter wrapped
     } else plat_inc64(&ts_missed);
-    __atomic_store_n(&ts_busy[t->pair], 0, __ATOMIC_RELEASE);
+    if (!timed && fps_profile_on) fps_profile_add(FPS_GPU_MISSED, 0, 0);
     free(t->note.args);
-    free(t);
+    __atomic_store_n(&ts_busy[t->pair], 0, __ATOMIC_RELEASE);
 }
 
 // At the start of a command buffer (sub_lock held): the pair it times, -1 untimed.
@@ -226,7 +236,11 @@ static int ts_open(VkCommandBuffer cb) {
         if (ts_state != 1) return -1;
     }
     uint32_t p = ts_next % TS_PAIRS;
-    if (__atomic_load_n(&ts_busy[p], __ATOMIC_ACQUIRE)) { plat_inc64(&ts_missed); return -1; }
+    if (__atomic_load_n(&ts_busy[p], __ATOMIC_ACQUIRE)) {
+        plat_inc64(&ts_missed);
+        if (fps_profile_on) fps_profile_add(FPS_GPU_MISSED, 0, 0);
+        return -1;
+    }
     ts_next++;
     ts_busy[p] = 1;
     vkCmdResetQueryPool(cb, ts_pool, 2 * p, 2);
@@ -242,9 +256,8 @@ static void ts_close(VkCommandBuffer cb, int pair, uint64_t fence, PartNote *n) 
         return;
     }
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, 2 * (uint32_t)pair + 1);
-    TsRead *t = calloc(1, sizeof *t);
-    if (!t) rt_fatal("vk: out of memory");
-    t->pair = (uint32_t)pair, t->fence = fence;
+    TsRead *t = &ts_reads[pair];
+    *t = (TsRead){.pair = (uint32_t)pair, .fence = fence};
     if (n) t->note = *n, t->noted = 1, n->args = NULL;
     vk_completion_add(fence, ts_read_cb, t);
 }
@@ -256,7 +269,7 @@ static void ts_begin(VkCommandBuffer cb) {
 }
 
 static void ts_end(VkCommandBuffer cb, uint64_t fence) {
-    ts_close(cb, ts_cur, fence, &note);
+    ts_close(cb, ts_cur, fence, vk_sync_noting() ? &note : NULL);
     ts_cur = -1;
 }
 
@@ -315,9 +328,14 @@ static void completion_main(void *arg) {
                 vk_device_fault_report(r);
                 rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
             }
-            vkGetSemaphoreCounterValue(c->device, c->timeline, &reached);
+            r = vkGetSemaphoreCounterValue(c->device, c->timeline, &reached);
+            if (r != VK_SUCCESS) {
+                vk_device_fault_report(r);
+                rt_fatal("vk: reading the completion timeline failed (%d)", (int)r);
+            }
             plat_mutex_lock(&st_lock);
             if (reached > issued) reached = issued;
+            __atomic_store_n(&gpu_reached, reached, __ATOMIC_RELEASE);
         }
         while (qn && queue[qhead].fence <= reached) {
             Pending p = queue[qhead++];
@@ -378,6 +396,7 @@ void vk_sync_start(void) {
         }
         plat_mutex_lock(&st_lock);
         issued = done = now;
+        __atomic_store_n(&gpu_reached, now, __ATOMIC_RELEASE);
         if (reserved < now) reserved = now;
         stop = 0;
         plat_mutex_unlock(&st_lock);
@@ -390,25 +409,48 @@ void vk_sync_start(void) {
     plat_mutex_unlock(&start_lock);
 }
 
-// The index of a command buffer the GPU no longer uses, claimed for value `fence`. Called with sub_lock held; may move
-// slots[].
+static void reclaim_slots(uint64_t reached) {
+    while (slot_head >= 0 && slots[slot_head].fence <= reached) {
+        int i = slot_head;
+        slot_head = slots[i].next;
+        slots[i].next = slot_free;
+        slot_free = i;
+    }
+    if (slot_head < 0) slot_tail = -1;
+}
+
+// All parts of a submission share its final fence. Claims and reclamation are ordered under sub_lock.
 static int claim_slot(VkCtx *c, uint64_t fence) {
-    uint64_t gpu = 0;
-    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
-    for (int i = 0; i < nslots; i++)
-        if (slots[i].fence <= gpu) {
-            slots[i].fence = fence;
-            return i;
+    if (slot_free < 0) {
+        reclaim_slots(__atomic_load_n(&gpu_reached, __ATOMIC_ACQUIRE));
+        if (slot_free < 0 && slot_head >= 0 && slots[slot_head].fence < fence && slot_probe_fence != fence) {
+            // The completion thread can be asleep or in a callback. Probe at most once per submission.
+            slot_probe_fence = fence;
+            uint64_t reached;
+            if (vkGetSemaphoreCounterValue(c->device, c->timeline, &reached) == VK_SUCCESS) reclaim_slots(reached);
         }
-    CmdSlot *n = realloc(slots, sizeof *n * (size_t)(nslots + 1));
-    if (!n) rt_fatal("vk: out of memory (command buffers)");
-    slots = n;
-    CmdSlot *s = &slots[nslots];
-    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cmd_pool,
-                                      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (vkAllocateCommandBuffers(c->device, &ai, &s->cb) != VK_SUCCESS) rt_fatal("vk: command buffer allocation");
-    s->fence = fence;
-    return nslots++;
+    }
+    int i = slot_free;
+    if (i >= 0) slot_free = slots[i].next;
+    else {
+        if (nslots == slot_cap) {
+            if (slot_cap > INT_MAX / 2) rt_fatal("vk: too many command buffers");
+            slot_cap = slot_cap ? slot_cap * 2 : 32;
+            CmdSlot *n = realloc(slots, sizeof *n * (size_t)slot_cap);
+            if (!n) rt_fatal("vk: out of memory (command buffers)");
+            slots = n;
+        }
+        i = nslots++;
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cmd_pool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        if (vkAllocateCommandBuffers(c->device, &ai, &slots[i].cb) != VK_SUCCESS) rt_fatal("vk: command buffer allocation");
+    }
+    slots[i].fence = fence;
+    slots[i].next = -1;
+    if (slot_tail >= 0) slots[slot_tail].next = i;
+    else slot_head = i;
+    slot_tail = i;
+    return i;
 }
 
 static CmdSlot *take_slot(VkCtx *c, uint64_t fence) {
@@ -449,7 +491,9 @@ static VkCommandBuffer split_impl(int wait) {
     VkCommandBuffer pro = prologue(c, cur_fence);
     VkCommandBufferSubmitInfo cbi[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pro},
                                         {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb}};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = pro ? 2 : 1,
+    VkSemaphoreSubmitInfo bw = vk_mem_mirror_bind_wait();   // sparse mirror pieces bound for the prologue
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = bw.semaphore ? 1u : 0u,
+                        .pWaitSemaphoreInfos = &bw, .commandBufferInfoCount = pro ? 2 : 1,
                         .pCommandBufferInfos = pro ? cbi : cbi + 1};
     vk_queue_lock();
     VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, prefix);
@@ -531,7 +575,9 @@ uint64_t vk_sync_submit_record(VkSyncRecordFn record, void *context, uint64_t su
                                         {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb}};
     VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = c->timeline,
                                  .value = fence, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+    VkSemaphoreSubmitInfo bw = vk_mem_mirror_bind_wait();
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = bw.semaphore ? 1u : 0u,
+                        .pWaitSemaphoreInfos = &bw,
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
@@ -542,7 +588,6 @@ uint64_t vk_sync_submit_record(VkSyncRecordFn record, void *context, uint64_t su
         vk_device_fault_report(r);
         rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)fence, (int)r);
     }
-    s->fence = recorded ? fence : 0;
     plat_mutex_lock(&st_lock);
     __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
     plat_cond_broadcast(&cv_work);
@@ -598,6 +643,8 @@ int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns) {
 
 static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
     vk_sync_start();
+    // The completion thread publishes mirror write-backs and guest reports before advancing done.
+    if (vk_sync_fence_done() >= value) return 1;
     plat_mutex_lock(&st_lock);
     int ok;
     if (value > issued && value > reserved) {
@@ -654,7 +701,9 @@ void vk_sync_shutdown(void) {
         cmd_pool = VK_NULL_HANDLE;
         free(slots);
         slots = NULL;
-        nslots = 0;
+        nslots = slot_cap = 0;
+        slot_free = slot_head = slot_tail = -1;
+        slot_probe_fence = 0;
         plat_mutex_unlock(&sub_lock);
         __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
     }

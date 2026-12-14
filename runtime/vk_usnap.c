@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "fps_profile.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -108,6 +109,20 @@ static void arena_done(void *arg) {   // completion thread: the GPU has read it
     plat_mutex_unlock(&free_lock);
 }
 
+static void collect_range(uint64_t lo, uint64_t hi) {
+    // Consecutive per-object blocks often touch. Merge them before they reach the sorter.
+    if (U.ncol) {
+        Rng *last = &U.col[U.ncol - 1];
+        if (lo <= last->hi && hi >= last->lo) {
+            if (lo < last->lo) last->lo = lo;
+            if (hi > last->hi) last->hi = hi;
+            return;
+        }
+    }
+    if (U.ncol == U.ccol) U.col = grow(U.col, &U.ccol, sizeof *U.col);
+    U.col[U.ncol++] = (Rng){lo, hi};
+}
+
 static void collect(const op_hdr *h, int depth) {
     for (;;) {
         if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
@@ -122,9 +137,8 @@ static void collect(const op_hdr *h, int depth) {
         if (h->op == OP_BIND_UBO) {
             const p_bind_buf *b = a;
             if (b->addr && b->size) {
-                if (U.ncol == U.ccol) U.col = grow(U.col, &U.ccol, sizeof *U.col);
                 uint64_t n = b->size < MAX_RANGE ? b->size : MAX_RANGE;
-                U.col[U.ncol++] = (Rng){b->addr & ~(uint64_t)(ALIGN - 1), b->addr + n};
+                collect_range(b->addr & ~(uint64_t)(ALIGN - 1), b->addr + n);
             }
         }
         h = nvn_op_next(h);
@@ -142,7 +156,7 @@ static int wr_by_lo(const void *a, const void *b) {
 
 // Sorts the collected ranges by lo. A town frame binds about 10,000 uniform ranges and qsort took half a millisecond
 // of the copy's 0.96 ms on the game thread, so they go through an LSD radix sort on (lo - lowest) / ALIGN, three
-// passes of 11 bits; qsort is left for a span that does not fit in 33 bits (2 TiB).
+// passes of up to 11 bits; qsort is left for a span that does not fit in 33 bits (2 TiB).
 #define RADIX_BITS 11
 static void sort_col(void) {
     static Rng *tmp;
@@ -150,11 +164,15 @@ static void sort_col(void) {
     int n = U.ncol;
     if (n < 2) return;
     uint64_t lo = UINT64_MAX, hi = 0;
+    int sorted = 1;
     for (int i = 0; i < n; i++) {
+        if (i && U.col[i - 1].lo > U.col[i].lo) sorted = 0;
         if (U.col[i].lo < lo) lo = U.col[i].lo;
         if (U.col[i].lo > hi) hi = U.col[i].lo;
     }
-    if ((hi - lo) / ALIGN >> (3 * RADIX_BITS)) {
+    if (sorted) return;
+    uint64_t span = (hi - lo) / ALIGN;
+    if (span >> (3 * RADIX_BITS)) {
         qsort(U.col, (size_t)n, sizeof *U.col, by_lo);
         return;
     }
@@ -164,8 +182,8 @@ static void sort_col(void) {
         if (!(tmp = malloc((size_t)ctmp * sizeof *tmp))) rt_fatal("vk_usnap: out of memory");
     }
     Rng *src = U.col, *dst = tmp;
-    for (int pass = 0; pass < 3; pass++) {
-        int shift = pass * RADIX_BITS, count[1 << RADIX_BITS] = {0};
+    for (int shift = 0; span >> shift; shift += RADIX_BITS) {
+        int count[1 << RADIX_BITS] = {0};
         for (int i = 0; i < n; i++) count[(src[i].lo - lo) / ALIGN >> shift & ((1 << RADIX_BITS) - 1)]++;
         for (int k = 0, sum = 0; k < 1 << RADIX_BITS; k++) {
             int c = count[k];
@@ -175,7 +193,7 @@ static void sort_col(void) {
         Rng *t = src;
         src = dst, dst = t;
     }
-    if (src != U.col) memcpy(U.col, src, (size_t)n * sizeof *src);   // three passes end in tmp
+    if (src != U.col) memcpy(U.col, src, (size_t)n * sizeof *src);
 }
 
 // Keeps the GPU writes of submissions that are not done, merged into disjoint ranges sorted by lo (the terrain rewrites
@@ -259,7 +277,9 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
         memcpy(U.arena->map + U.reg[i].off, (const void *)(uintptr_t)U.reg[i].lo, U.reg[i].hi - U.reg[i].lo);
     vmaFlushAllocation(vk_ctx()->vma, U.arena->alloc, 0, total);   // a no-op on coherent memory
     U.on = 1;
-    U.subs++, U.regions += (uint64_t)U.nreg, U.bytes += total, U.copy_ns += kern_now_ns() - t0;
+    uint64_t elapsed = kern_now_ns() - t0;
+    U.subs++, U.regions += (uint64_t)U.nreg, U.bytes += total, U.copy_ns += elapsed;
+    if (fps_profile_on) fps_profile_add(FPS_UNIFORM, elapsed, total);
 }
 
 void vk_usnap_end(uint64_t fence) {

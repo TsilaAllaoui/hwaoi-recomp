@@ -72,6 +72,7 @@ static Ov ovs[] = {
     {"nfp.StopDetection", "_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE"},
     {"nfp.GetTagInfo", "_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE"},
     {"nfp.GetModelInfo", "_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE"},
+    {"nfp.Unmount", "_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE"},
     {"err.ShowError", "_ZN2nn3err9ShowErrorENS_6ResultE"},
     // SDK-internal (section 5.2)
     {"nndiagStartup", "nndiagStartup"},
@@ -344,14 +345,18 @@ static void probe_messages(void) {
            (unsigned long long)(waited / 1000000), late == 0x21 ? "ok" : "FAILED");
 }
 
-// A system event bound by an override: not signalled, then signalled through the kernel, then (auto-clear) cleared.
-static int event_works(uint64_t ev, int autoclear) {
+static int event_set(uint64_t ev) {
     static uint64_t try_wait;
     if (!try_wait && !(try_wait = ldr_symbol(TRY_WAIT_SYSTEM_EVENT))) rt_fatal("probe-services: no %s", TRY_WAIT_SYSTEM_EVENT);
-    int before = (uint8_t)rt_call(gc, try_wait, 1, ev);
+    return (uint8_t)rt_call(gc, try_wait, 1, ev);
+}
+
+// A system event bound by an override: not signalled, then signalled through the kernel, then (auto-clear) cleared.
+static int event_works(uint64_t ev, int autoclear) {
+    int before = event_set(ev);
     kern_signal_system_event(ev);
-    int after = (uint8_t)rt_call(gc, try_wait, 1, ev);
-    int again = (uint8_t)rt_call(gc, try_wait, 1, ev);
+    int after = event_set(ev);
+    int again = event_set(ev);
     return !before && after && again == !autoclear;
 }
 
@@ -363,22 +368,37 @@ static void probe_applet(void) {
     CHECK(CALL("prepo.AddInternetConnectionStatus", U(report), U("a"), U("b"), U("c")) == 0,
           "AddInternetConnectionStatus");
     CHECK(CALL("nfp.Initialize", 0) == 0 && (uint32_t)CALL("nfp.GetState", 0) == 1, "nfp initialize");
-    uint8_t handles[64];
+    uint64_t handles[8] = {0};
     int32_t count = 7;
-    CHECK((uint32_t)CALL("nfp.ListDevices", U(handles), U(&count), 4) == 0x8073 && count == 0, "nfp ListDevices");
+    CHECK(CALL("nfp.ListDevices", U(handles), U(&count), 4) == 0 && count == 1, "nfp ListDevices");
     uint64_t ev = U(guest_alloc(0x100));
     CHECK(CALL("nfp.AttachAvailabilityChangeEvent", ev) == 0, "AttachAvailabilityChangeEvent");
     int nfp_event = event_works(ev, 0);
     CHECK(nfp_event, "the nfp availability event does not work as a manual-clear system event");
+    uint64_t activate = U(guest_alloc(0x100)), deactivate = U(guest_alloc(0x100));
+    CHECK(CALL("nfp.AttachActivateEvent", activate, U(handles)) == 0 &&
+          CALL("nfp.AttachDeactivateEvent", deactivate, U(handles)) == 0, "nfp Attach(De)activateEvent");
+    uint8_t dump[540] = {0x04, 0x11, 0x22, 0x88 ^ 0x04 ^ 0x11 ^ 0x22, 0x33, 0x44, 0x55, 0x66}, out[0x100];
+    memcpy(dump + 12, "\xf1\x10\xff\xee", 4);
+    memcpy(dump + 0x54, "\x01\x00\x00\x00\x00\x04\x00\x02", 8);   // amiibo ID 01000000 00040002
+    CHECK(!nfp_place_tag(dump, 100), "a 100-byte file went on the nfp reader");
     CHECK((uint32_t)CALL("nfp.GetDeviceState", U(handles)) == 0, "nfp device state");
-    static const char *const none[] = {"nfp.Mount", "nfp.GetNpadId", "nfp.AttachActivateEvent", "nfp.AttachDeactivateEvent",
-                                       "nfp.StartDetection", "nfp.StopDetection", "nfp.GetTagInfo", "nfp.GetModelInfo"};
-    uint8_t out[0x100];
-    for (size_t i = 0; i < sizeof none / sizeof *none; i++) {
-        int first_is_handle = !strcmp(none[i], "nfp.Mount") || strstr(none[i], "Detection");
-        uint64_t r = first_is_handle ? CALL(none[i], U(handles), 0, 0) : CALL(none[i], U(out), U(handles));
-        CHECK((uint32_t)r == 0x8073, "%s: %#x, not device-not-found", none[i], (uint32_t)r);
-    }
+    CHECK((uint32_t)CALL("nfp.Mount", U(handles), 0, 3) == 0x9273, "nfp Mount without a tag");
+    CHECK(CALL("nfp.StartDetection", U(handles)) == 0 && CALL("nfp.GetDeviceState", U(handles)) == 1, "StartDetection");
+    CHECK(nfp_place_tag(dump, sizeof dump) && CALL("nfp.GetDeviceState", U(handles)) == 2 && event_set(activate) &&
+          !event_set(activate), "a placed amiibo does not activate the auto-clear event");
+    uint8_t *tag = guest_alloc(0x58), *model = guest_alloc(0x40);
+    CHECK(CALL("nfp.Mount", U(handles), 0, 3) == 0 && CALL("nfp.GetTagInfo", U(tag), U(handles)) == 0 &&
+          CALL("nfp.GetModelInfo", U(model), U(handles)) == 0 && CALL("nfp.Unmount", U(handles)) == 0, "nfp Mount/read");
+    CHECK(!memcmp(tag, "\x04\x11\x22\x33\x44\x55\x66", 7) && tag[10] == 7 && tag[0x20] == 1 && tag[0x24] == 2 &&
+          !memcmp(model, "\x01\x00\x00\x00\x04\x00\x00", 7), "nfp TagInfo/ModelInfo");
+    uint32_t npad = 9;
+    CHECK(CALL("nfp.GetNpadId", U(&npad), U(handles)) == 0 && npad == 0, "nfp GetNpadId");
+    CHECK(CALL("nfp.StopDetection", U(handles)) == 0 && event_set(deactivate), "StopDetection did not lift the amiibo");
+    CHECK(CALL("nfp.StartDetection", U(handles)) == 0 && CALL("nfp.GetDeviceState", U(handles)) == 1,
+          "the amiibo was found again after StopDetection");
+    CHECK((uint32_t)CALL("nfp.GetTagInfo", U(out), U(handles)) == 0x9273, "GetTagInfo while searching");
+    CALL("nfp.StopDetection", U(handles));
     CHECK(CALL("nfp.Finalize", 0) == 0 && (uint32_t)CALL("nfp.GetState", 0) == 0, "nfp finalize");
     CALL("err.ShowError", 0x2a8);
     CALL("nndiagStartup", 0);
@@ -391,7 +411,7 @@ static void probe_applet(void) {
     CALL("err.InitializeContextWriterApi", 0);
     CALL("pctl.Initialize", 0);
     CALL("diag.InitializeApplicationAbortObserver", 0);
-    printf("applet/prepo/nfp/err: launch parameter none, volume balance, play reports local, no NFC device, "
+    printf("applet/prepo/nfp/err: launch parameter none, volume balance, play reports local, virtual NFC reader, "
            "availability event (bound through the SDK's CreateSystemEvent) %s\n", nfp_event ? "ok" : "FAILED");
 }
 
@@ -463,12 +483,13 @@ static void probe_time(void) {
     int zero = 1;
     for (int i = 0; i < 0xd0; i++) zero &= !a[i];
     CHECK(zero, "ClockSnapshot() did not clear the snapshot");
-    CHECK(CALL("time.ClockSnapshot.Create", U(a)) == 0 && CALL("time.ClockSnapshot.Create", U(b)) == 0, "snapshots");
+    CHECK(CALL("time.ClockSnapshot.Create", U(a)) == 0 && CALL("time.ClockSnapshot.Create", U(b)) == 0 && a[0xcd] == 1,
+          "snapshots");
     int64_t span = -1;
-    CHECK(CALL("time.CalculateSpanBetween", U(&span), U(a), U(b)) == 0 && span >= 0, "span between snapshots");
+    CHECK((uint8_t)CALL("time.CalculateSpanBetween", U(&span), U(a), U(b)) == 1 && span >= 0, "span between snapshots");
     CHECK(CALL("time.UserDifference", U(a), U(b)) == 0, "user clock difference");
     b[0x98] ^= 1;   // the steady clock's source id (ClockSnapshot +0x90: value, +0x98: source)
-    CHECK((uint32_t)CALL("time.CalculateSpanBetween", U(&span), U(a), U(b)) == 0x18074u, "span across sources");
+    CHECK((uint8_t)CALL("time.CalculateSpanBetween", U(&span), U(a), U(b)) == 0, "span across sources");
     CHECK(CALL("time.Finalize", 0) == 0 && (uint8_t)CALL("time.IsInitialized", 0) == 0, "time finalize");
     printf("time: ToCalendarTimeInUtc/ToPosixTimeFromUtc round trip %d values %s; local %04d-%02d-%02d %02d:%02d zone %s "
            "offset %+d s; snapshot location %s\n", (int)(sizeof ts / sizeof *ts), rt_bad ? "FAILED" : "ok", local.year,

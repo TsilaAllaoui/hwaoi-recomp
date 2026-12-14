@@ -68,7 +68,7 @@ site hwaoi_display main 01af1b00 f2c00029 d503201f
 # {u32 1920, 1080}: the layer size becomes the canvas, so the cameras frame the
 # canvas at every output and text scales with it. add610's own perspective path
 # (callers outside the setup, e.g. b2c1f4 on a size change) gets the same size.
-# 2D primitives (map icons, minimap markers) are handled by the af42dc sites below.
+# 2D primitives (map icons, minimap markers) are handled by the af42dc/af43d0/af3b24 sites below.
 set hwaoi_ui_canvas TOTK_UI_CANVAS 1
 site hwaoi_ui_canvas main 00576ff8 f9400119 @page:x25 f9405739
 site hwaoi_ui_canvas main 00add844 2d400680 @page:x9 2d550520
@@ -81,3 +81,26 @@ site hwaoi_ui_canvas main 00af42e4 a9402448 ad400440 @page:x9 bd40b922 4f829000 
 site hwaoi_ui_canvas main 00af42e8 a9412c4a d503201f
 site hwaoi_ui_canvas main 00af42ec a9012c2a d503201f
 site hwaoi_ui_canvas main 00af42f0 a9002428 d503201f
+# Its rectangle form (renderer slots 0 and 4: af3788, af3d7c) expands {x0,y0,x1,y1} into the same four corners at
+# main+af43d0 without scaling, and slot 3 (af3b24, type-1 items) stores its two points (s0..s3, kept in s12..s9)
+# unscaled; above 1080p both land short of their position towards the upper left, as af42dc's corners did.
+# af43d8/dc: ldr q0 <- rect; fmul by page +0xb8; v0 = {x0,y0,x1,y0}, v3 = {x0,y1,x1,y1}; stp q0, q3 -> corners.
+site hwaoi_ui_canvas main 00af43d8 bd400040 3dc00040 @page:x9 bd40b922 4f829000
+site hwaoi_ui_canvas main 00af43dc bd000020 4ea01c03 6e1c2400 6e0c6463 ad000c20
+site hwaoi_ui_canvas main 00af43e0 bd400440 d503201f
+site hwaoi_ui_canvas main 00af43e4 bd000420 d503201f
+site hwaoi_ui_canvas main 00af43e8 bd400840 d503201f
+site hwaoi_ui_canvas main 00af43ec bd000820 d503201f
+site hwaoi_ui_canvas main 00af43f0 bd400440 d503201f
+site hwaoi_ui_canvas main 00af43f4 bd000c20 d503201f
+site hwaoi_ui_canvas main 00af43f8 bd400040 d503201f
+site hwaoi_ui_canvas main 00af43fc bd001020 d503201f
+site hwaoi_ui_canvas main 00af4400 bd400c40 d503201f
+site hwaoi_ui_canvas main 00af4404 bd001420 d503201f
+site hwaoi_ui_canvas main 00af4408 bd400840 d503201f
+site hwaoi_ui_canvas main 00af440c bd001820 d503201f
+site hwaoi_ui_canvas main 00af4410 bd400c40 d503201f
+site hwaoi_ui_canvas main 00af4414 bd001c20 d503201f
+# af3b74/78 (target branch only; s13 is saved by af3b24's prologue): ldr s13 <- page +0xb8; fmul s12..s9 by s13.
+site hwaoi_ui_canvas main 00af3b74 f94202a8 @page:x9 bd40b92d 1e2d098c 1e2d096b f94202a8
+site hwaoi_ui_canvas main 00af3b78 f94206a9 1e2d094a 1e2d0929 f94206a9

@@ -2329,12 +2329,12 @@ const GfxShader *gfx_shader_await(int stage, const uint8_t *control, const uint8
     }
     XWait *w;
     while ((w = *wait_slot(r.key)) && !w->failed) plat_cond_wait(&X.done, &X.lock);
+    int failed = w != NULL;
     plat_mutex_unlock(&X.lock);
     perf_end(PERF_XLATE, p0);
-    wait_note(stage, "one-shot draw", t0);
-    if (w) return NULL;                                    // failed: logged by the worker
-    s = gfx_shader_get_async(stage, control, code, code_size, a, &pending);
-    return pending ? NULL : s;
+    wait_note(stage, stage == GFX_STAGE_CS ? "dispatch" : "one-shot draw", t0);
+    // A completed job can reuse a prefetched shader under another key. Resolve it here without queuing a second job.
+    return failed ? NULL : gfx_shader_get(stage, control, code, code_size, NULL, a);
 }
 
 int gfx_shader_prefetch(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
@@ -2513,6 +2513,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
 #define SPIRV_GRACE_MS 30000u
 #define SPIRV_SCAN_MS 10000u
 #define SPIRV_MIN_BYTES 4096u                              // smaller modules are not worth a file read
+#define HWAOI_SPIRV_KEEP_BYTES (128ll << 20)
 
 typedef struct Retired { struct Retired *next; uint32_t *spirv; uint64_t at_ms, bytes; } Retired;
 static struct {
@@ -2561,12 +2562,20 @@ static void spirv_trim_pass(void) {
         }
     plat_mutex_unlock_shared(&cache_lock);
     __atomic_store_n(&T.resident_bytes, resident, __ATOMIC_RELAXED);
+    // HWAoI revisits shader sets across battles. Keep a warm working set through scene changes.
+    int64_t keep = RT_TARGET_HWAOI ? HWAOI_SPIRV_KEEP_BYTES : 0;
+    if (resident <= keep) n = 0;
+    int64_t remaining = resident;
     for (int i = 0; i < n; i++) {
         GfxShader *s = pick[i];
         plat_mutex_lock_shared(&cache_lock);   // held for one entry at a time: inserts wait at most one file read
         if (cache_gen != gen) {
             plat_mutex_unlock_shared(&cache_lock);
             break;
+        }
+        if (remaining - (int64_t)s->words * 4 < keep) {
+            plat_mutex_unlock_shared(&cache_lock);
+            continue;
         }
         uint32_t *cur = __atomic_load_n(&s->spirv, __ATOMIC_ACQUIRE);
         for (int from = 1; cur && from <= 2; from++) {
@@ -2590,6 +2599,7 @@ static void spirv_trim_pass(void) {
             plat_mutex_unlock(&T.lock);
             plat_inc64(&T.trimmed);
             __atomic_add_fetch(&T.trimmed_bytes, (int64_t)r->bytes, __ATOMIC_RELAXED);
+            remaining -= (int64_t)r->bytes;
             break;
         }
         plat_mutex_unlock_shared(&cache_lock);

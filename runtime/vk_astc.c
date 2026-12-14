@@ -416,10 +416,9 @@ static VkDeviceSize region_bc(const VkAstcRegion *r) { return region_in(r, 4, 4)
 
 typedef struct { uint32_t in_base, out_base, width, height, bx, bslice; } BcPush;   // bc3_encode.comp Params
 
-int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, const VkAstcRegion *rg, int n, uint32_t bw,
+int vk_astc_record(VkCommandBuffer cb, VkBuffer src, int upload, const VkAstcRegion *rg, int n, uint32_t bw,
                    uint32_t bh, int srgb, int bc, VkImage img, VkImageAspectFlags aspect, VkBuffer readback) {
     static volatile int32_t n_fail, n_unaligned;
-    (void)src_size;
     VkCtx *c = vk_ctx();
     if (!c || !vk_astc_gpu() || bw < 4 || bh < 4 || bw > 12 || bh > 12) return 0;
     plat_mutex_lock_shared(&g_lock);
@@ -456,13 +455,25 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VkBuffer sb;
-    VmaAllocation sa;
-    if (vmaCreateBuffer(c->vma, &bi, &aci, &sb, &sa, NULL) != VK_SUCCESS) {
+    int reused = 0;
+    VkBuffer sb = upload ? vk_upload_astc_scratch(bi.size, &reused) : VK_NULL_HANDLE;
+    VmaAllocation sa = NULL;
+    if (!sb && vmaCreateBuffer(c->vma, &bi, &aci, &sb, &sa, NULL) != VK_SUCCESS) {
         if (plat_inc32(&n_fail) <= 16)
             rt_log("vk: ASTC scratch buffer of %llu bytes failed: texture left undecoded",
                    (unsigned long long)(cap_in + cap_out));
         return 0;
+    }
+    if (reused) {
+        VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        VkAccessFlags2 writes = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        VkBufferMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, .srcStageMask = stages,
+            .srcAccessMask = writes, .dstStageMask = stages,
+            .dstAccessMask = writes | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = sb, .size = VK_WHOLE_SIZE};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
+        vkCmdPipelineBarrier2(cb, &di);
     }
     plat_mutex_lock(&g_lock);
     int need_tab = !G.tab_uploaded;
@@ -498,9 +509,13 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = (uint32_t)i,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                       .pBufferInfo = &dbi[i]};
-    VkBufferImageCopy *copies = calloc((size_t)n, sizeof *copies);
-    VkBufferCopy *bcp = calloc((size_t)n, sizeof *bcp);
-    if (!copies || !bcp) rt_fatal("vk: out of memory (ASTC regions)");
+    VkBufferImageCopy local_copies[16], *copies = local_copies;
+    VkBufferCopy local_bcp[16], *bcp = local_bcp;
+    if (n > 16) {
+        copies = malloc((size_t)n * sizeof *copies);
+        bcp = malloc((size_t)n * sizeof *bcp);
+        if (!copies || !bcp) rt_fatal("vk: out of memory (ASTC regions)");
+    }
     VkDeviceSize rb_off = 0;
     int chunks = 0;
     for (int i0 = 0; i0 < n; chunks++) {
@@ -595,8 +610,8 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         vk_astc_time_summary();
     }
     n_dispatch += (uint64_t)n;
-    free(copies), free(bcp);
-    vk_defer_buffer(sb, sa);
+    if (copies != local_copies) free(copies), free(bcp);
+    if (sa) vk_defer_buffer(sb, sa);
     return 1;
 }
 

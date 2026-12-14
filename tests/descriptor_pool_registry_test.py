@@ -47,6 +47,11 @@ GfxStats gfx_counters;
 static unsigned checks, dependencies;
 void rt_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); }
 void rt_fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); exit(2); }
+int tex_vk_format(int format, TexVkFormat *out) {
+    if (format != NVN_FORMAT_RGBA_DXT5_SRGB) rt_fatal("unexpected view format %d\n", format);
+    *out = (TexVkFormat){.vk = VK_FORMAT_BC3_SRGB_BLOCK, .ideal = VK_FORMAT_BC3_SRGB_BLOCK};
+    return 1;
+}
 #define CHECK(c) do { checks++; if (!(c)) { fprintf(stderr, "descriptor check line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 // Deterministic single-thread primitives. Actual recursive-mutex/once implementations below enforce their nesting.
 uint32_t plat_thread_id(void) { return 1; }
@@ -136,6 +141,29 @@ int main(void) {
     dpool_ref short_table = refs[0]; short_table.count = id;
     CHECK(!lookup(&short_table, id) && !vk_texture_slot_token(&refs[0], -1));
     dpool_ref unmapped = {(uintptr_t)pixels[0], (uint32_t)count, 0}; CHECK(!lookup(&unmapped, id));
+
+    // Recycled storage may have a newer RGBA render target at the same guest address as the BC3 slot.
+    Tex compressed = resident[0], live_bc3 = resident[0];
+    compressed.t.d.format = NVN_FORMAT_RGBA_DXT5_SRGB;
+    compressed.pub.format = VK_FORMAT_BC3_SRGB_BLOCK;
+    compressed.released = 1;
+    make_key(&compressed.t, &compressed.key);
+    nvn_hm_put(&by_key, &compressed.key, &compressed);
+    resident[0].pub.format = VK_FORMAT_R8G8B8A8_UNORM;
+    nvn_hm_put(&by_addr, &resident[0].key.addr, &resident[0]);
+    view_t bc3_view = {.set_format = 1, .format = NVN_FORMAT_RGBA_DXT5_SRGB};
+    vk_texture_register(&refs[0], id + 1, &compressed.t, &bc3_view);
+    CHECK(lookup(&refs[0], id + 1) == &compressed.pub);
+    live_bc3.pub.format = VK_FORMAT_BC3_UNORM_BLOCK;
+    live_bc3.pub.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    live_bc3.pub.samples = 1;
+    live_bc3.pub.create_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    resident[0].next_at = &live_bc3;
+    agen[agen_idx(resident[0].key.addr)]++;
+    CHECK(lookup(&refs[0], id + 1) == &live_bc3.pub);
+    vk_texture_register(&refs[0], id + 1, &textures[0], &bc3_view);
+    CHECK(lookup(&refs[0], id + 1) == &live_bc3.pub);
+    resident[0].next_at = NULL;
 
     // The actual SetPool API captures a value: finalizing/reinitializing the wrapper cannot redirect the recording.
     Cpu record = {0}; record.x[1] = (uintptr_t)&tables[0]; nvnp_nvnCommandBufferSetTexturePool(&record);
@@ -227,7 +255,8 @@ def source():
              ('nvn_api_core.c', 'nvn_api_obj.c', 'nvn_api_cmd.c', 'vk_texture.c', 'vk_memory.c', 'vk_exec.c',
               'platform/common.c')}
     core, obj, cmd, tex, memory, replay, common = files.values()
-    parts = [PRELUDE, statement(memory, 'enum { POOL_IMPORT'), typedef(memory, 'VPage'), typedef(memory, 'PoolRec')]
+    parts = [PRELUDE, statement(memory, 'enum { POOL_IMPORT'), typedef(memory, 'VPage'),
+             typedef(memory, 'MirrorFlush'), typedef(memory, 'PoolRec')]
     parts += [typedef(tex, name) for name in ('TexKey', 'Tex', 'TexSlot', 'SampSlot', 'DescSlot')]
     parts += [statement(tex, 'enum { DESC_TEXTURE')]
     for text, names in ((tex, ('static PlatRMutex tex_lock', 'static PlatOnce tex_once', 'static nvn_hmap by_key',
@@ -248,7 +277,8 @@ static void make_fresh_snap(Tex *t) { (void)t; dependencies++; rt_fatal("unexpec
             (memory, ('int vk_mem_descriptor_key(',)),
             (tex, ('static int descriptor_key(', 'static DescSlot *descriptor_slot(', 'static void descriptor_registered(',
                 'void vk_texture_register(', 'static Tex *slot_resolve(', 'uint64_t vk_texture_slot_token(',
-                'const VkTexImage *vk_texture_by_id_locked(', 'void vk_sampler_register(', 'int vk_sampler_params(',
+                'const VkTexImage *vk_texture_by_id_locked(', 'void vk_sampler_register(', 'int vk_sampler_params_locked(',
+                'int vk_sampler_params(',
                 'void vk_texture_descriptors_retire('))):
         parts += [function(text, start) for start in starts]
     parts += [r'''

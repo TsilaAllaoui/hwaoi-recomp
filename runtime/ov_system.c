@@ -1,7 +1,7 @@
 // Adapted from MacNativeGames games/totk/runtime/services.c (lines 208-302), applet_host.c, account.c, time_host.c and
 // shared_font.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames contributors).
-// System service overrides: nn::oe, applet, am, prepo, nfp, err, aoc, pctl, diag,
-// account, time and pl, and the six observers. Nothing here talks to a Horizon service; each call is answered by the
+// System service overrides: nn::oe, applet, am, prepo, err, aoc, pctl, diag,
+// account, time and pl, and the six observers (nfp: ov_nfp.c). Nothing here talks to a Horizon service; each call is answered by the
 // host. Stub rule: queries and initialisation succeed with neutral values, data paths stop with a named fatal.
 //
 // Environment:
@@ -26,11 +26,8 @@
 #include "ov.h"
 #include "platform/platform.h"
 
-#define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
 #define ACCOUNT_R_INVALID 0x7c67u          // MacNativeGames' result for an unknown user handle or uid
 #define TIME_R_INVALID 0x74u
-#define TIME_R_SOURCE_MISMATCH 0x18074u
-
 static void need(int ok, const char *what) {
     if (!ok) rt_fatal("%s", what);
 }
@@ -189,7 +186,7 @@ static void ov_resume_enabled(Cpu *c) { plat_xchg32(&notify_resume, (int32_t)(ar
 static void ov_operation_enabled(Cpu *c) { plat_xchg32(&notify_operation, (int32_t)(arg_x(c, 0) & 0xff)); }
 static void ov_performance_enabled(Cpu *c) { plat_xchg32(&notify_performance, (int32_t)(arg_x(c, 0) & 0xff)); }
 
-// ==== nn::oe, applet, am, prepo, nfp, err (applet_host.c)
+// ==== nn::oe, applet, am, prepo, err (applet_host.c)
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static PlatCond message_cv = PLAT_COND_INIT;
 static uint32_t messages[32];
@@ -282,27 +279,6 @@ static void ov_report_save(Cpu *c) {   // Result PlayReport::Save() and Save(con
     ret_x(c, 0);
 }
 static void ov_result_ok(Cpu *c) { ret_x(c, 0); }   // RequestImmediateTransmission, AddInternetConnectionStatus
-
-// nn::nfp: no NFC reader
-static volatile int32_t nfp_state;
-static void ov_nfp_initialize(Cpu *c) { plat_xchg32(&nfp_state, 1); ret_x(c, 0); }
-static void ov_nfp_finalize(Cpu *c) { plat_xchg32(&nfp_state, 0); ret_x(c, 0); }
-static void ov_nfp_state(Cpu *c) { ret_x(c, (uint64_t)nfp_state); }
-// Result ListDevices(DeviceHandle *out, int *count, int max)
-static void ov_nfp_list(Cpu *c) {
-    int32_t *count = arg_p(c, 1);
-    if (count) *count = 0;
-    ret_x(c, NFP_R_DEVICE_NOT_FOUND);
-}
-// Result AttachAvailabilityChangeEvent(os::SystemEventType *event)
-static void ov_nfp_availability(Cpu *c) {
-    uint64_t ev = arg_x(c, 0);
-    if (!ev) rt_fatal("nn::nfp::AttachAvailabilityChangeEvent: null event");
-    kern_bind_system_event(c, ev, 0);
-    ret_x(c, 0);
-}
-static void ov_nfp_no_device(Cpu *c) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); }
-static void ov_nfp_device_state(Cpu *c) { ret_x(c, 0); }   // DeviceState GetDeviceState(const DeviceHandle &): none
 
 // void err::ShowError(Result): the game's error dialog, logged
 static void ov_show_error(Cpu *c) {
@@ -498,7 +474,7 @@ typedef struct {
     CalendarInfo user_info, network_info;
     SteadyClockTimePoint steady;
     char location[0x24];
-    uint8_t automatic_correction, type, pad[2];
+    uint8_t automatic_correction, type, pad[2];   // type: detail::GetClockSnapshotInitialType, 0 = never filled
 } ClockSnapshot;
 _Static_assert(sizeof(SteadyClockTimePoint) == 0x18 && sizeof(CalendarTime) == 8 && sizeof(CalendarInfo) == 0x18,
                "nn::time types");
@@ -674,18 +650,51 @@ static void ov_snapshot_create(Cpu *c) {
     n.steady = steady;
     location_name(n.location);
     n.automatic_correction = 1;
+    n.type = 1;   // what the time service writes for GetClockSnapshot(type 1), the standard system clock
     *s = n;
     ret_x(c, 0);
 }
 
-// Result CalculateSpanBetween(TimeSpan *out, const ClockSnapshot &a, const ClockSnapshot &b): nanoseconds
+// bool CalculateSpanBetween(TimeSpan *out, const ClockSnapshot &a, const ClockSnapshot &b): nanoseconds. This SDK
+// returns true on success (sdk+0x554650: cset eq on the service's result), not a Result.
 static void ov_span_between(Cpu *c) {
     int64_t *out = arg_p(c, 0);
     const ClockSnapshot *a = arg_p(c, 1), *b = arg_p(c, 2);
-    if (!out || !a || !b) { ret_x(c, TIME_R_INVALID); return; }
-    if (memcmp(a->steady.source, b->steady.source, 16)) { ret_x(c, TIME_R_SOURCE_MISMATCH); return; }
+    if (!out || !a || !b || memcmp(a->steady.source, b->steady.source, 16)) { ret_x(c, 0); return; }
     *out = (b->steady.value - a->steady.value) * 1000000000ll;
+    ret_x(c, 1);
+}
+
+// The SDK's PeriodicBenefitClaim code (amiibo once a day) is plain computation on snapshots, but its wrapper aborts
+// without the time service session (g_pStaticService), which the host never opens, and two of its queries go to
+// the service. Those two are answered here; the wrapper calls the SDK's detail function directly.
+// Result detail::GetStandardUserSystemClockAutomaticCorrectionUpdatedTime(SteadyClockTimePoint *out): never changed
+static void ov_correction_updated(Cpu *c) {
+    SteadyClockTimePoint *out = arg_p(c, 0);
+    if (!out) rt_fatal("nn::time::detail::GetStandardUserSystemClockAutomaticCorrectionUpdatedTime: null output");
+    *out = steady_now();
+    out->value = 0;
     ret_x(c, 0);
+}
+// Result detail::GetDeviceLocationNameAndUpdatedTime(LocationName *name, SteadyClockTimePoint *updated)
+static void ov_location_updated(Cpu *c) {
+    char *name = arg_p(c, 0);
+    SteadyClockTimePoint *out = arg_p(c, 1);
+    if (!name || !out) rt_fatal("nn::time::detail::GetDeviceLocationNameAndUpdatedTime: null output");
+    location_name(name);
+    *out = steady_now();
+    out->value = 0;
+    ret_x(c, 0);
+}
+// PeriodicBenefitClaimResult ClaimPeriodicBenefitWithUserSystemClock(PeriodicBenefitClaimContext *, const
+// ClockSnapshot &, const TimeSpan &max_penalty, const TimeSpan &acceptable, const CheckCalendarTimeCallback *)
+static void ov_claim_benefit(Cpu *c) {
+    static uint64_t detail;
+    if (!detail && !(detail = ldr_symbol("_ZN2nn4time6detail39ClaimPeriodicBenefitWithUserSystemClockEPNS0_27Periodic"
+                                         "BenefitClaimContextERKNS0_13ClockSnapshotERKNS_8TimeSpanES9_PKNS0_25CheckCale"
+                                         "ndarTimeCallbackE")))
+        rt_fatal("nn::time::ClaimPeriodicBenefitWithUserSystemClock: the SDK's detail function is missing");
+    ret_x(c, rt_call(c, detail, 5, arg_x(c, 0), arg_x(c, 1), arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)));
 }
 
 // TimeSpan CalculateStandardUserSystemClockDifferenceByUser(const ClockSnapshot &a, const ClockSnapshot &b): the
@@ -831,20 +840,6 @@ HOST_OVERRIDE("_ZN2nn5prepo10PlayReport4SaveEv", ov_report_save);
 HOST_OVERRIDE("_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", ov_report_save);
 HOST_OVERRIDE("_ZN2nn5prepo28RequestImmediateTransmissionEv", ov_result_ok);
 HOST_OVERRIDE("_ZN2nn5prepo27AddInternetConnectionStatusEPNS0_10PlayReportEPKcS4_S4_", ov_result_ok);
-HOST_OVERRIDE("_ZN2nn3nfp10InitializeEv", ov_nfp_initialize);
-HOST_OVERRIDE("_ZN2nn3nfp8FinalizeEv", ov_nfp_finalize);
-HOST_OVERRIDE("_ZN2nn3nfp8GetStateEv", ov_nfp_state);
-HOST_OVERRIDE("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", ov_nfp_list);
-HOST_OVERRIDE("_ZN2nn3nfp29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", ov_nfp_availability);
-HOST_OVERRIDE("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", ov_nfp_device_state);
-HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultE", ov_show_error);
 
 HOST_OVERRIDE("nndiagStartup", ov_diag_startup);
@@ -883,6 +878,12 @@ HOST_OVERRIDE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", 
 HOST_OVERRIDE("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_", ov_span_between);
 HOST_OVERRIDE("_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_",
               ov_user_difference);
+HOST_OVERRIDE("_ZN2nn4time6detail56GetStandardUserSystemClockAutomaticCorrectionUpdatedTimeEPNS0_20SteadyClockTimePointE",
+              ov_correction_updated);
+HOST_OVERRIDE("_ZN2nn4time6detail35GetDeviceLocationNameAndUpdatedTimeEPNS0_12LocationNameEPNS0_20SteadyClockTimePointE",
+              ov_location_updated);
+HOST_OVERRIDE("_ZN2nn4time39ClaimPeriodicBenefitWithUserSystemClockEPNS0_27PeriodicBenefitClaimContextERKNS0_13ClockSnap"
+              "shotERKNS_8TimeSpanES8_PKNS0_25CheckCalendarTimeCallbackE", ov_claim_benefit);
 
 HOST_OVERRIDE("_ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE", ov_font_state);
 HOST_OVERRIDE("_ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE", ov_font_address);

@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CC = Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw/bin/clang.exe")
-DEPS = Path("F:/TotKDependencies/runtime/deps/include")
+DEPS = Path(os.environ.get("HWAOI_TEST_DEPS", "F:/TotKDependencies/runtime/deps")) / "include"
 sys.path.insert(0, str(ROOT / "tests"))
 from nvn2_compute_c0_test import function
 
@@ -38,6 +38,7 @@ static VkImageFormatProperties caps={.maxExtent={64,64,16},.maxMipLevels=4,.maxA
     .sampleCounts=VK_SAMPLE_COUNT_1_BIT,.maxResourceSize=UINT64_MAX};
 VkCtx *vk_ctx(void) {return &context;}
 void rt_fatal(const char *fmt,...) {va_list ap;va_start(ap,fmt);vfprintf(stderr,fmt,ap);va_end(ap);exit(73);}
+void rt_log(const char *fmt,...) {va_list ap;va_start(ap,fmt);vfprintf(stderr,fmt,ap);va_end(ap);}
 int vk_astc_native(VkFormat f) {(void)f;return 0;}
 int vk_astc_bc(void) {return 0;}
 void vk_texture_lock(void) {}
@@ -108,6 +109,12 @@ int main(int argc,char **argv) {
         .swz={NVN_TEXTURE_SWIZZLE_R,NVN_TEXTURE_SWIZZLE_G,NVN_TEXTURE_SWIZZLE_B,NVN_TEXTURE_SWIZZLE_A}};
     view_t v={.set_format=1,.format=NVN_FORMAT_RGBA8,.set_levels=1,.base_level=2,.nlevels=1,
         .set_layers=1,.min_layer=3,.nlayers=2};
+    if(!strcmp(mode,"sampled-recycled-bc3")) {
+        img.format=VK_FORMAT_R8G8B8A8_UNORM;
+        v.format=NVN_FORMAT_RGBA_DXT5_SRGB;
+        CHECK(get_view(NULL,&img,&v,1,0x102,0)==VK_NULL_HANDLE && creates==0);
+        puts("sampled stand-in check passed");return 0;
+    }
     if(!strncmp(mode,"sampled-",8)) {
         VkFormat want=linear.vk;
         if(!strcmp(mode,"sampled-rgba-srgb")) img.format=linear.vk,v.format=NVN_FORMAT_RGBA8_SRGB,want=srgb.vk;
@@ -177,7 +184,7 @@ int main(int argc,char **argv) {
     return (preamble + key + nodes + function(tex, "static VkFormatFeatureFlags features_of(") +
             function(tex, "static int block_views_ok(") + function(tex, "static int enable_srgb_storage(") +
             function(draw, "static VkImageViewType res_view_type(") + function(draw, "static VkComponentSwizzle swz_of(") +
-            function(draw, "VkImageAspectFlags vk_exec_view_aspect(") + function(draw, "static int sampled_format_compatible(") +
+            function(draw, "VkImageAspectFlags vk_exec_view_aspect(") +
             function(draw, "static VkImageView get_view(") +
             function(draw, "VkImageView vk_exec_target_view(") + main)
 
@@ -201,12 +208,12 @@ class SrgbImageViewTests(unittest.TestCase):
                              "sampled-rgba-linear", "sampled-rgba-srgb", "sampled-bc1", "sampled-bc3", "sampled-bc7",
                              "sampled-immutable", "sampled-no-feature", "sampled-no-usage", "sampled-depth", "sampled-ms",
                              "sampled-unobserved-bc2", "sampled-cross-class", "sampled-unknown", "sampled-fallback",
-                             "sampled-alpha-remap", "sampled-creation-failure"):
+                             "sampled-alpha-remap", "sampled-creation-failure", "sampled-recycled-bc3"):
                     with self.subTest(opt=opt, case=case):
                         result = subprocess.run([str(exe), case], capture_output=True, text=True,
                                                 encoding="utf-8", errors="replace", timeout=10)
                         good = case in ("capabilities", "views", "sampled-rgba-linear", "sampled-rgba-srgb",
-                                        "sampled-bc1", "sampled-bc3", "sampled-bc7")
+                                        "sampled-bc1", "sampled-bc3", "sampled-bc7", "sampled-recycled-bc3")
                         self.assertEqual(result.returncode, 0 if good else 73, result.stdout + result.stderr)
                         self.assertIn("check passed" if good else "vk:", result.stdout if good else result.stderr)
 

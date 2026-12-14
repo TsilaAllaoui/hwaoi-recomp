@@ -340,6 +340,41 @@ int main(int argc, char **argv) {
 
 @unittest.skipUnless(os.name == "nt" and CC.is_file(), "Existing Windows Clang required")
 class KernelLockWaitIndexTests(unittest.TestCase):
+    def test_poll_cap_and_slot_release(self):
+        kernel = (ROOT / "runtime/kernel.c").read_text(encoding="utf-8")
+        policy = kernel[kernel.index("static int64_t g_kspin_ns"):kernel.index("// SleepConditionVariableSRW")]
+        fixture = r'''
+#include <assert.h>
+#include <stdint.h>
+#define NCORE 6
+static int ready, wake_on_unlock, lock_held = 1;
+static uint64_t tick;
+static int cfg_int(const char *key) { return 20; }
+static uint32_t plat_cpu_usable(void) { return 12; }
+static uint64_t kern_now_ns(void) { return tick; }
+static void plat_pause(void) { tick += 1000; }
+static void rt_log(const char *fmt, ...) {}
+static void unlock(void) { assert(lock_held); lock_held = 0; ready = wake_on_unlock; }
+static void lock(void) { assert(!lock_held); lock_held = 1; }
+''' + policy + r'''
+int main(void) {
+    assert(kspin_ns() == 20000 && g_kspin_limit == 4);
+    g_kspinning = 4;
+    assert(!kspin(&ready, 1, 20000) && lock_held && !tick && g_kspinning == 4);
+    g_kspinning--;
+    wake_on_unlock = 1;
+    assert(kspin(&ready, 1, 20000) && g_kspinning == 3 && lock_held);
+    wake_on_unlock = 0;
+    assert(!kspin(&ready, 1, 20000) && g_kspinning == 3 && lock_held && tick >= 20000);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="hwaoi-spin-cap-") as tmp:
+            path = Path(tmp) / "test.c"
+            exe = path.with_suffix(".exe")
+            path.write_text(fixture, encoding="utf-8")
+            subprocess.run([str(CC), "-O2", str(path), "-o", str(exe)], check=True, timeout=30)
+            subprocess.run([str(exe)], check=True, timeout=10)
+
     def compile(self, directory, optimization, mutation=None):
         path = Path(directory) / (mutation or "production")
         path.with_suffix(".c").write_text(source(mutation), encoding="utf-8")

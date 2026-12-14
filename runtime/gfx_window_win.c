@@ -1,5 +1,5 @@
 // The Win32 back end of the window (gfx_wsys.h): the window and its message loop on a thread of their own, F11
-// fullscreen, the settings TOTK_WINDOW_SIZE and TOTK_FULLSCREEN, the monitor's refresh rate, focus, the Vulkan surface.
+// fullscreen, F7 amiibo scan, the settings TOTK_WINDOW_SIZE and TOTK_FULLSCREEN, the monitor's refresh rate, focus, the Vulkan surface.
 // The swapchain and the present are gfx_present.c's. The in-game menu's keyboard and mouse come from the window
 // procedure (ui/menu_win.cpp), and so do the game's (input_win.c).
 //
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <commdlg.h>
 #include <imm.h>
 
 #include "cfg.h"
@@ -21,6 +22,7 @@
 #include "input.h"
 #include "input_win.h"
 #include "nvn_api.h"
+#include "ov.h"
 #include "ui/menu.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -201,12 +203,35 @@ int gfx_window_monitor_size(int *w, int *h) {
     return 1;
 }
 
+// F7: an amiibo dump for the virtual NFC reader (ov_nfp.c). The dialog's modal loop keeps dispatching this window's
+// messages, and the game gets no keyboard while it has the focus.
+static void pick_amiibo(HWND h) {
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW ofn = {.lStructSize = sizeof ofn, .hwndOwner = h, .lpstrFile = path, .nMaxFile = MAX_PATH,
+                         .lpstrFilter = L"amiibo dumps (*.bin)\0*.bin\0All files\0*.*\0", .lpstrTitle = L"Scan an amiibo",
+                         .Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR};
+    input_cursor_suspend(1);
+    BOOL chosen = GetOpenFileNameW(&ofn);
+    uint8_t dump[1024];
+    size_t n = 0;
+    FILE *f = chosen ? _wfopen(path, L"rb") : NULL;
+    if (f) {
+        n = fread(dump, 1, sizeof dump, f);
+        fclose(f);
+    }
+    if (chosen && !nfp_place_tag(dump, n))
+        MessageBoxW(h, L"Not an amiibo dump: expected a 540-byte NTAG215 .bin (532 and 572 bytes also work).",
+                    L"Scan an amiibo", MB_OK | MB_ICONWARNING);
+    input_cursor_suspend(0);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     LRESULT input_res;
     if (input_window_msg(h, m, w, l, &input_res)) return input_res;
     if (menu_window_msg(h, m, w, l, &input_res)) return input_res;
     switch (m) {
     case WM_KEYDOWN:
+        if (w == VK_F7 && !(l & (1 << 30)) && !menu_is_open()) pick_amiibo(h);
         if (w == VK_F11 && !(l & (1 << 30))) {   // bit 30: auto-repeat
             input_cursor_suspend(1);
             toggle_fullscreen(h);

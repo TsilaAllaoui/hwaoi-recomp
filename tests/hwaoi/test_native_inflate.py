@@ -10,7 +10,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 CC = Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw/bin/clang.exe")
-DLL = Path("F:/GCC/ucrt64/bin/zlib1.dll")
+DLL = Path(os.environ.get("HWAOI_TEST_ZLIB", "F:/GCC/ucrt64/bin/zlib1.dll"))
 
 
 def packet(payload):

@@ -25,6 +25,8 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "fs.h"
+#include "fps_profile.h"
 #include "host.h"
 #include "platform/platform.h"
 #include "sha256.h"
@@ -619,7 +621,7 @@ static int selftest(void) {
 }
 
 static int usage(const char *argv0) {
-    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
+    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--fps-profile] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-kernel | --probe-ipc | --probe-ipc-lifetime | --probe-services | --probe-input | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-present-color | --probe-shader | --probe-shader-geometry | --probe-vkmem | "
                     "--probe-vkexec | --probe-vkgeometry | --probe-vkgeometry-passthrough | --probe-vkgeometry-passthrough-ordering | --probe-vkclear | --probe-vkcopy-astc | --probe-vkpool | --probe-vkreset | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --play-experimental | --boot |--seconds S [--shot PNG]]\n", argv0);
@@ -658,13 +660,22 @@ static void portable_paths(RtConfig *c) {
     c->profile = portable_path(exe, "TOTK_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
+static void shader_defaults(const char *dir) {
+    if (!getenv("HWAOI_IR_BANKS")) plat_setenv("HWAOI_IR_BANKS", "1");
+    if (!cfg_is_set("TOTK_XLATE")) {
+        char path[PLAT_PATH_MAX * 3];
+        snprintf(path, sizeof path, "%s/xlate-managed-irbanks/totk_xlate" PLAT_EXE_SUFFIX, dir);
+        if (plat_file_exists(path)) plat_setenv("HWAOI_XLATE", path);
+    }
+}
+
 // --play-experimental defaults, each applied only when the player has not set it (environment or totk.ini wins).
 // Already the default without any setting: GPU=vulkan, INPUT=auto, PIPE_PREBUILD=1, PIPE_SYNC=0, POOL_DIAG/CORE_STALL_DIAG off.
 // Left unset on purpose (diagnostic only): HWAOI_TRACE (sched,perf just adds log lines), DKB_SHADER_FAILURE_DUMP (no report dir here).
 static void play_defaults(void) {
     static const char *const env_on[][2] = {
         {"HWAOI_PROGRESS", "1"}, {"HWAOI_GSV_LOCAL_FRAME_POLICY", "1"}, {"HWAOI_NATIVE_INFLATE", "1"},
-        {"HWAOI_POOL_BACKPRESSURE", "1"}, {"HWAOI_IR_BANKS", "1"}};
+        {"HWAOI_POOL_BACKPRESSURE", "1"}};
     for (size_t i = 0; i < sizeof env_on / sizeof *env_on; i++)
         if (!getenv(env_on[i][0])) plat_setenv(env_on[i][0], env_on[i][1]);
     if (!cfg_is_set("TOTK_RUMBLE")) plat_setenv("HWAOI_RUMBLE", "0");
@@ -676,16 +687,22 @@ static void play_defaults(void) {
             if (plat_file_exists(libz[i])) { plat_setenv("HWAOI_ZLIB_DLL", libz[i]); break; }
     }
 #endif
-    if (!cfg_is_set("TOTK_XLATE")) {
-        char exe[PLAT_PATH_MAX * 2], x[PLAT_PATH_MAX * 3];
-        int n = plat_exe_path(exe, sizeof exe);
-        char *cut = n && n < sizeof exe ? plat_last_sep(exe) : NULL;
-        if (cut) {
-            *cut = 0;
-            snprintf(x, sizeof x, "%s/xlate-managed-irbanks/totk_xlate" PLAT_EXE_SUFFIX, exe);
-            if (plat_file_exists(x)) plat_setenv("HWAOI_XLATE", x);
-        }
+    char exe[PLAT_PATH_MAX * 2], path[PLAT_PATH_MAX * 3];
+    int n = plat_exe_path(exe, sizeof exe);
+    char *cut = n && n < sizeof exe ? plat_last_sep(exe) : NULL;
+    if (!cut) return;
+    *cut = 0;
+#ifdef _WIN32
+    if (!getenv("HWAOI_ZLIB_DLL")) {
+        snprintf(path, sizeof path, "%s/zlib1.dll", exe);
+        if (plat_file_exists(path)) plat_setenv("HWAOI_ZLIB_DLL", path);
     }
+    if (!getenv("HWAOI_LIBDEFLATE_DLL")) {
+        snprintf(path, sizeof path, "%s/libdeflate.dll", exe);
+        if (plat_file_exists(path)) plat_setenv("HWAOI_LIBDEFLATE_DLL", path);
+    }
+#endif
+    shader_defaults(exe);
 }
 
 int main(int argc, char **argv) {
@@ -706,6 +723,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *mode = NULL;
+    int fps_profile = 0;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
                           : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
@@ -721,6 +739,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--shot")) {
             if (++i == argc) return usage(argv[0]);
             cfg.shot = argv[i];
+        } else if (!strcmp(argv[i], "--fps-profile")) {
+            fps_profile = 1;
         } else if (!mode && !strncmp(argv[i], "--", 2)) {
             mode = argv[i];
         } else {
@@ -729,13 +749,19 @@ int main(int argc, char **argv) {
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
+    int default_play = RT_TARGET_HWAOI && !mode && !cfg.seconds && romfs_uses_nup_exefs(cfg.exefs);
+    if (default_play) mode = "--play-experimental";
 #if RT_TARGET_HWAOI && !HWAOI_ALLOW_EXPERIMENTAL_BOOT
     if (!mode || !strcmp(mode, "--boot")) {
         fprintf(stderr, "HWAoI runtime port is not boot-qualified yet. CPU generation does not establish game compatibility.\n");
         return 2;
     }
 #endif
-    log_open(!mode);
+    log_open(!mode || default_play || (fps_profile && !strcmp(mode, "--play-experimental")));
+    if (fps_profile && !fps_profile_start()) {
+        rt_log("fps profile: could not start the report in the executable's logs directory");
+        return 2;
+    }
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         rt_boot();
@@ -783,8 +809,18 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-astc")) return probe_astc();
     if (!strcmp(mode, "--probe-vkdevice")) return probe_vkdevice();
     if (!strcmp(mode, "--probe-movie")) return probe_movie();
-    if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
-    if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();
+    if (!strcmp(mode, "--prepare-shaders") || !strcmp(mode, "--warm-shaders")) {
+        if (RT_TARGET_HWAOI) {
+            char exe[PLAT_PATH_MAX * 2];
+            int len = plat_exe_path(exe, sizeof exe);
+            char *cut = len && len < sizeof exe ? plat_last_sep(exe) : NULL;
+            if (cut) {
+                *cut = 0;
+                shader_defaults(exe);
+            }
+        }
+        return !strcmp(mode, "--prepare-shaders") ? vk_pipeline_prepare_shaders() : vk_pipeline_warm_shaders();
+    }
     if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
     return usage(argv[0]);
 }

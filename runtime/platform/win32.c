@@ -683,7 +683,14 @@ void plat_aligned_free(void *p) { _aligned_free(p); }
 
 // ---- process
 
+#ifdef HWAOI_PGO_GEN
+extern int __llvm_profile_write_file(void);
+#endif
+
 void plat_exit(int code) {
+#ifdef HWAOI_PGO_GEN
+    if (__llvm_profile_write_file()) fprintf(stderr, "HWAoI PGO: failed to write the LLVM profile\n");
+#endif
     fflush(stdout);
     fflush(stderr);
     ExitProcess((UINT)code);
