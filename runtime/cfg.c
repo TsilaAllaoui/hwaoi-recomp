@@ -124,7 +124,7 @@ static const CfgMeta metas[] = {
     {"ASPECT", "fit", "fit|stretch", LIVE}, {"FOV", "100", "70..140", LIVE},
     // temporal AA / upscaling (vk_temporal.c): device extensions and the scene size are set at start; FSR sharpens by
     // SHARPNESS
-    {"TEMPORAL", "off", "off|fsr", RESTART}, {"FSR_QUALITY", "native", "native|quality|balanced|performance", RESTART},
+    {"TEMPORAL", "off", "off|fsr|dlss", RESTART}, {"FSR_QUALITY", "native", "native|quality|balanced|performance", RESTART},
     {"FSR_VERSION", "auto", NULL, RESTART},
     // the game's own sharpening while temporal AA runs: unset = off then (FSR sharpens), game, or 0..100; read once
     {"SCENE_SHARPNESS", "", NULL, RESTART},
@@ -170,6 +170,7 @@ static const CfgMeta metas[] = {
     {"SMALL_MEMORY_POOLS", "0", "0|1", RESTART},
 #endif
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART}, {"REPLAY_ASYNC", "0", "0|1", RESTART},
+    {"NARROW_TRANSFER", "0", "0|1", RESTART},
     {"FREE_CORES", "0", "0|1", RESTART}, {"TIMER_1MS", "1", "0|1", RESTART},
     {"KSPIN_US", "20", "0..1000", RESTART},   // kernel waits poll before they sleep; off below 6 logical CPUs
     {"REC_SPIN_US", "0", "0..1000", RESTART}, // recorder idle poll by the clock; 0: 4096 pauses
@@ -181,7 +182,7 @@ static const CfgMeta metas[] = {
     {"PIPE_PREBUILD", "1", "0|1", RESTART}, {"PREWARM_XLATE", "", "1..64", RESTART}, {"GPL", "", "0|1", RESTART},
     // textures and memory
     {"ASTC", "auto", "auto|gpu|native|cpu", RESTART}, {"MEMORY", "auto", "auto|import|mirror|verify", RESTART},
-    {"TEX_ALIAS", "1", "0|1", RESTART}, {"TEX_VRAM_PRESSURE", "90", "0..100", RESTART}, {"ASTC_BC", "0", "0|1", RESTART}, {"ZSTD_NATIVE", "1", "0|1", RESTART}, {"ZSTD_CHECK", "0", "0|1", RESTART},
+    {"TEX_ALIAS", "1", "0|1", RESTART}, {"TEX_VRAM_PRESSURE", RT_TARGET_HWAOI ? "85" : "90", "0..100", RESTART}, {"ASTC_BC", "0", "0|1", RESTART}, {"ZSTD_NATIVE", "1", "0|1", RESTART}, {"ZSTD_CHECK", "0", "0|1", RESTART},
     // render fixes
     {"EXPERIMENTAL_GEOMETRY", "0", "0|1", RESTART},
     {"LOD_GUARD", "1", "0|1", RESTART}, {"FIX_C0", "1", "0|1", RESTART}, {"FIX_INDIRECT_RESET", "1", "0|1", RESTART}, {"FIX_VS_FAULT", "1", "0|1", RESTART}, {"FIX_ZERO", "1", "0|1", RESTART},

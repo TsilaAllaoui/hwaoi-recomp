@@ -1,7 +1,7 @@
 """CPU checks of the actual opt-in geometry-context logger and its passive query guards.
 
-Actual VkExec/program/payload headers and the NVN2 classifier are used. Stage and
-origin lookup, passive inspection and logging are bounded spies over original
+Actual VkExec/program/payload headers and stage classification are used.
+Origin lookup, passive inspection and logging are bounded spies over original
 metadata-only fixtures. No shader body, Vulkan library or GPU is executed.
 Each child process starts with fresh logger environment/cache/cap state.
 """
@@ -31,10 +31,11 @@ def source():
 #define NVN_STAGE_VS 0
 #define NVN_STAGE_FS 1
 #define NVN_STAGE_GS 2
-static unsigned checks,failures,classifications,stage_lookups,origin_lookups,passive_queries;
+static unsigned checks,failures,classifications,origin_lookups,passive_queries;
 static unsigned contexts,buffer_logs,other_logs,inspect_fail;
 #define CHECK(c,m) do {checks++;if(!(c)){failures++;fprintf(stderr,"FAIL: %s\n",m);}}while(0)
-static uint8_t controls[3][0x880],code_tokens[3],compact[8];
+static uint8_t controls[3][0x880],compact[8];
+static uint32_t code_tokens[3];
 static uint8_t buffer0[64],buffer1[128],buffer2[256];
 static const uint64_t origins[3]={UINT64_C(0x0123456789abcdef),UINT64_C(0xfedcba9876543210),UINT64_C(0xa5a55a5a12345678)};
 static const int stages[3]={NVN_STAGE_VS,NVN_STAGE_GS,NVN_STAGE_FS};
@@ -60,26 +61,13 @@ int gfx_shader_is_nvn2(const uint8_t *control) {
           "classifier sees only owned control metadata");
     return original_is_nvn2(control);
 }
-// Stage discovery is an explicit provider. The actual logger must reject raw
-// compact controls before this legacy-shaped metadata lookup is called.
-static int find_stage(const prog_t *program,int stage,const uint8_t **control,const uint8_t **code,uint32_t *length) {
-    stage_lookups++;
-    CHECK(program && program->nstage<=6,"legacy stage provider requires a bounded program");
-    if(!program || program->nstage>6)return 0;
-    for(uint32_t i=0;i<program->nstage;i++) {
-        const uint8_t *ctl=program->sd[i].control;
-        CHECK(ctl!=compact,"compact control never reaches legacy stage provider");
-        if(!ctl || ctl==compact)continue;
-        uint32_t stored;memcpy(&stored,ctl+0x714,4);
-        if(stored==(uint32_t)stage) {
-            *control=ctl;*code=(const uint8_t *)(uintptr_t)program->sd[i].data;*length=0;return 1;
-        }
-    }
-    return 0;
+uint64_t gfx_shader_nvn2_hash(const uint8_t *control,const uint8_t *code) {
+    (void)control;(void)code;
+    CHECK(0,"malformed compact program never reaches the shader hash");return 0;
 }
 uint64_t nvn2_origin(const uint8_t *code) {
     origin_lookups++;
-    for(unsigned i=0;i<3;i++)if(code==code_tokens+i)return origins[stages[i]];
+    for(unsigned i=0;i<3;i++)if(code==(const uint8_t *)&code_tokens[i])return origins[stages[i]];
     CHECK(0,"origin lookup never reads shader bytes or an unknown pointer");return 0;
 }
 int vk_mem_inspect(uint64_t address,uint64_t size,VkMemInspect *out) {
@@ -94,7 +82,7 @@ int vk_mem_inspect(uint64_t address,uint64_t size,VkMemInspect *out) {
 }
 '''
     actual = "\n".join(function(draw, name) for name in (
-        "static void geometry_context_buffer_log(", "static void geometry_context_log("))
+        "static int program_stage_info(", "static void geometry_context_buffer_log(", "static void geometry_context_log("))
     after = r'''
 static void initialize(VkExec *ex,prog_t *program) {
     memset(ex,0,sizeof *ex);memset(program,0,sizeof *program);
@@ -114,7 +102,7 @@ static void untouched(const VkExec *ex,const VkExec *saved,const prog_t *program
     CHECK(!memcmp(program,saved_program,sizeof *program),"logger leaves the program object unchanged");
 }
 static void zero_queries(void) {
-    CHECK(!classifications && !stage_lookups && !origin_lookups && !passive_queries,"guard path performs no classification, stage, origin or passive queries");
+    CHECK(!classifications && !origin_lookups && !passive_queries,"guard path performs no stage, origin or passive queries");
     CHECK(!contexts && !buffer_logs,"guard path emits no context or buffer record");
 }
 int main(int argc,char **argv) {
@@ -134,7 +122,7 @@ int main(int argc,char **argv) {
         geometry_context_log(&ex,OP_DRAW,&direct);zero_queries();CHECK(other_logs==1,"invalid filter is diagnosed once and disabled");
     } else if(!strcmp(mode,"nonmatch")) {
         geometry_context_log(&ex,OP_DRAW,&direct);
-        CHECK(classifications==3 && stage_lookups==3 && origin_lookups==3,"nonmatching filter only performs bounded stage metadata lookup");
+        CHECK(classifications==6 && origin_lookups==3,"nonmatching filter only performs bounded stage metadata lookup");
         CHECK(!passive_queries && !contexts && !buffer_logs,"nonmatching origin performs zero passive queries");
     } else if(!strcmp(mode,"zero-filter-no-program")) {
         ex.prog=NULL;geometry_context_log(&ex,OP_DRAW,&direct);zero_queries();
@@ -144,10 +132,11 @@ int main(int argc,char **argv) {
         else {
             uint32_t magic=0x98761234,version=0xc9;memcpy(compact,&magic,4);memcpy(compact+4,&version,4);
             program.sd[0].control=compact;
+            code_tokens[0]=1|(4<<5); // graphics header with invalid stage type zero
         }
         geometry_context_log(&ex,OP_DRAW,&direct);
-        CHECK(!stage_lookups && !origin_lookups,"overlong or compact program never enters legacy lookup");
-        CHECK(classifications==(!strcmp(mode,"compact")?1u:0u),"compact guard performs only the bounded eight-byte classifier read");
+        CHECK(!origin_lookups,"overlong or malformed compact program has no stage origin");
+        CHECK(classifications==(!strcmp(mode,"compact")?1u:0u),"stage discovery stops at the malformed stage");
         CHECK(contexts==1 && buffer_logs==3 && passive_queries==3,"unfiltered malformed program still describes recorded ranges passively");
         CHECK(strstr(last_context,"stage_metadata=unavailable")!=NULL,"malformed program metadata remains explicitly unavailable");
         program=saved_program;
@@ -157,14 +146,14 @@ int main(int argc,char **argv) {
         VkExec second=ex;second.prog=&other_program;const VkExec second_saved=second;
         for(unsigned i=0;i<25;i++)geometry_context_log(i&1?&second:&ex,OP_DRAW,&direct);
         CHECK(contexts==12 && buffer_logs==36 && passive_queries==36,"process-wide twelve-record cap permits at most thirty-six passive queries");
-        CHECK(classifications==36 && stage_lookups==36 && origin_lookups==36,"cap stops all metadata lookup on subsequent draws");
+        CHECK(classifications==72 && origin_lookups==36,"cap stops all metadata lookup on subsequent draws");
         CHECK(!memcmp(&second,&second_saved,sizeof second),"shared process cap never modifies a second replay object");
         CHECK(!memcmp(&other_program,&other_saved,sizeof other_program),"process cap is shared across distinct program objects");
     } else if(!strcmp(mode,"empty-ranges")) {
         p_bind_buf empty={.addr=0,.size=64},zero={.addr=(uintptr_t)buffer0,.size=0};
         geometry_context_buffer_log(1,"empty",&empty);geometry_context_buffer_log(2,"zero",&zero);
         CHECK(!passive_queries && buffer_logs==2,"empty recorded ranges log without querying a backing");
-        CHECK(!classifications && !stage_lookups && !origin_lookups,"buffer-only logger has no program dependency");
+        CHECK(!classifications && !origin_lookups,"buffer-only logger has no program dependency");
     } else {
         if(!strcmp(mode,"inspect-failure"))inspect_fail=1;
         if(!strcmp(mode,"indexed")) {
@@ -179,7 +168,7 @@ int main(int argc,char **argv) {
             CHECK(strstr(last_context,"count=unknown instances=unknown")!=NULL,"indirect argument counts remain unknown");
         } else geometry_context_log(&ex,OP_DRAW,&direct);
         CHECK(contexts==1 && buffer_logs==3 && passive_queries==3,"enabled matching draw issues exactly three passive range queries");
-        CHECK(classifications==3 && stage_lookups==3 && origin_lookups==3,"matching stage filter uses bounded metadata discovery");
+        CHECK(classifications==6 && origin_lookups==3,"matching stage filter uses bounded metadata discovery");
         CHECK(!other_logs,"valid filter emits no diagnostics");
     }
     untouched(&ex,&saved,&program,&saved_program);

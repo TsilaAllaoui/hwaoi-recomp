@@ -16,8 +16,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests/prototype"))
 from test_formats import make_nup, refresh_toc_hash, TITLE_ID
 from compiler import backend
-from hwaoi_romfs import prepare, romfs_inventory, verified_game
+from hwaoi_romfs import nup_exefs, prepare, romfs_inventory, verified_game
 from hwrecomp.nup import Nup, FormatError
+import romfs_index
 
 AOC_BASE = (TITLE_ID & ~0xFFF) + 0x1000
 # Synthetic package trees serve as both ExeFS and RomFS. Names stay sorted (the NUP reader requires it).
@@ -97,6 +98,32 @@ class UpdateNupTests(unittest.TestCase):
                                     (self.update, self.update, "must contain the HWAoI base game")):
             with self.subTest(error=error), Nup(game) as g, Nup(update) as u, self.assertRaisesRegex(FormatError, error):
                 verified_game(g, self.expected, u)
+
+    def test_direct_build_indexes_both_sources_without_copying(self):
+        before = (self.game.read_bytes(), self.update.read_bytes())
+        out = self.root / "direct"
+        result = prepare(self.game, out, self.expected, update_path=self.update, direct=True)
+        self.assertEqual(result["cache_bytes"], 0)
+        self.assertEqual([p.name for p in out.iterdir()], ["index.json"])
+        manifest = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        base_size = len(before[0])
+        members = nup_exefs(self.game, self.update, self.expected)
+        for row in manifest["files"]:
+            name = row["path"]
+            member = members[name]
+            self.assertEqual(row["offset"], member.member.offset + (base_size if name in UPDATE else 0))
+            self.assertEqual(member.read_bytes(), self.merged[name])
+        self.assertEqual((self.game.read_bytes(), self.update.read_bytes()), before)
+        romfs_index.write(out, self.root / "build")
+        config = (self.root / "build/romfs_config.h").read_text(encoding="utf-8")
+        self.assertIn(f'#define ROMFS_UPDATE_SIZE {len(before[1])}ull', config)
+        self.assertIn(f'{{"sdk", {manifest["exefs"]["sdk"]["offset"]}ull', config)
+
+        damaged = bytearray(before[1])
+        damaged[members["main"].member.offset] ^= 1
+        self.update.write_bytes(damaged)
+        with self.assertRaisesRegex(FormatError, "member SHA-256 mismatch"):
+            members["main"].read_bytes()
 
     def test_compiler_identity_exefs_and_dlc_nup(self):
         profile = {**self.expected, "modules": {}, "npdm_sha256": ""}

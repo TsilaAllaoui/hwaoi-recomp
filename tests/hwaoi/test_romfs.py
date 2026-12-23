@@ -175,6 +175,8 @@ class RomfsTests(unittest.TestCase):
             self.assertIn("ROMFS_NUP_MODE 1", (built / "romfs_config.h").read_text())
             with self.assertRaisesRegex(ValueError, "exists"):
                 prepare(path, out, expected, reserve_bytes=0)
+            with self.assertRaisesRegex(ValueError, "exists"):
+                prepare(path, out, expected, direct=True)
 
     def test_wrong_exefs_prevents_cache_creation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -184,6 +186,38 @@ class RomfsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "match"):
                 prepare(path, folder / "bad", expected, reserve_bytes=0)
             self.assertFalse((folder / "bad").exists())
+
+    def test_direct_index_keeps_compressed_extents_in_the_original(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path, expected, payloads = self.fixture(folder)
+            original = path.read_bytes()
+            out = folder / "direct"
+            result = prepare(path, out, expected, direct=True)
+            self.assertEqual(result["cache_bytes"], 0)
+            self.assertEqual([p.name for p in out.iterdir()], ["index.json"])
+            self.assertEqual(path.read_bytes(), original)
+            manifest = json.loads((out / "index.json").read_text())
+            raw, compressed = manifest["files"]
+            with Nup(path) as archive:
+                members = dict(select_romfs(archive, archive.packages))
+                self.assertEqual(raw["offset"], members["raw.bin"].offset)
+                self.assertEqual((compressed["offset"], compressed["stored_size"]),
+                                 (members["z.bin"].offset, members["z.bin"].stored_size))
+            self.assertEqual(compressed["size"], len(payloads["z.bin"]))
+            built = folder / "build"
+            romfs_index.write(out, built)
+            table = (built / "romfs-hashes.bin").read_bytes()
+            self.assertEqual(table[:64], hashlib.sha256(payloads["raw.bin"]).digest() + hashlib.sha256(payloads["z.bin"]).digest())
+            self.assertEqual(struct.unpack("<2Q", table[64:]), (0, compressed["stored_size"]))
+            self.assertIn("ROMFS_NUP_DIRECT 1", (built / "romfs_config.h").read_text())
+            self.assertEqual(prepare(path, out, expected, direct=True)["storage"], "nup-direct-v1")
+            compressed["offset"] = len(original) - 1
+            (out / "index.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(SystemExit, "outside the image"):
+                romfs_index.write(out, built)
+            with self.assertRaisesRegex(ValueError, "different file"):
+                prepare(path, out, expected, update_path=path, direct=True)
 
     def test_cache_size_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -221,6 +255,74 @@ int main(void) {
             exe = Path(temp) / "check.exe"
             subprocess.run([str(compiler), "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "runtime"), str(path), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
+
+    def test_verified_zstd_reads_extend_a_prefix(self):
+        compiler = Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw/bin/clang.exe")
+        deps = Path(os.environ.get("HWAOI_TEST_DEPS", "F:/TotKDependencies/runtime/deps"))
+        zstd = deps / "lib/libzstd.a"
+        if not compiler.is_file() or not zstd.is_file():
+            self.skipTest("test Clang and Zstandard required")
+        runtime = (ROOT / "runtime/romfs.c").read_text(encoding="utf-8")
+        extend = runtime[runtime.index("static void extend_decoded("):runtime.index("static void read_decoded(")]
+        fixture = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zstd.h>
+typedef struct { uint64_t offset, size; } Entry;
+typedef struct { uint8_t *bytes; ZSTD_DCtx *stream; size_t consumed, ready, capacity; } Decoded;
+static uint8_t *frame;
+static void need(int ok, const char *reason) { (void)reason; if (!ok) exit(3); }
+static void rt_fatal(const char *reason, ...) { need(0, reason); }
+static const char *entry_name(Entry e) { (void)e; return "fixture"; }
+static const uint8_t *nup_member_source(uint64_t offset, uint64_t size, uint64_t stored) {
+    assert(!offset && size && stored);
+    return frame;
+}
+static uint8_t *read_nup_member(const char *name, uint64_t offset, uint64_t size, uint64_t stored) {
+    (void)name;
+    (void)offset;
+    uint8_t *out = malloc(size);
+    assert(out && ZSTD_decompress(out, size, frame, stored) == size);
+    return out;
+}
+''' + extend + r'''
+int main(int argc, char **argv) {
+    (void)argv;
+    static uint8_t payload[3 * 1024 * 1024 + 197];
+    for (size_t i = 0; i < sizeof payload; ++i) payload[i] = (i ^ (i >> 11)) * 31;
+    size_t capacity = ZSTD_compressBound(sizeof payload);
+    frame = malloc(capacity);
+    assert(frame);
+    size_t stored = ZSTD_compress(frame, capacity, payload, sizeof payload, 1);
+    assert(!ZSTD_isError(stored));
+    Entry e = {.size = sizeof payload};
+    Decoded d = {0};
+    extend_decoded(&d, e, stored, 37);
+    assert(d.stream && d.ready == 256 * 1024 && d.capacity < e.size);
+    assert(!memcmp(payload, d.bytes, d.ready));
+    extend_decoded(&d, e, stored, 900 * 1024 + 31);
+    assert(d.stream && d.ready == 1024 * 1024 && !memcmp(payload, d.bytes, d.ready));
+    extend_decoded(&d, e, stored - (argc > 1), e.size);
+    assert(!d.stream && d.ready == e.size && !memcmp(payload, d.bytes, e.size));
+    free(d.bytes);
+    d = (Decoded){0};
+    extend_decoded(&d, e, stored, e.size);
+    assert(!d.stream && d.ready == e.size && !memcmp(payload, d.bytes, e.size));
+    free(d.bytes);
+    free(frame);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "stream.c"
+            path.write_text(fixture)
+            exe = path.with_suffix(".exe")
+            subprocess.run([str(compiler), "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(deps / "include"),
+                            str(path), str(zstd), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+            self.assertEqual(subprocess.run([str(exe), "truncated"]).returncode, 3)
 
 
 if __name__ == "__main__":

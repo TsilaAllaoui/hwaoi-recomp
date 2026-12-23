@@ -65,7 +65,10 @@ Lowered *lower(const uint8_t *control, const uint8_t *code) {
     }();
     const auto lowered = Shader::Ampere::LowerToMaxwell(native, "full", allow_ir_banks);
     if (!lowered) {
-        rt_log("nvn2: Ampere lowering failed at +%#x: %.*s", lowered.error_offset, (int)lowered.error.size(),
+        const size_t at = lowered.error_offset / 16;
+        const auto &w = at < native.size() ? native[at].words : decltype(native[0].words){};
+        rt_log("nvn2: Ampere lowering failed at +%#x (opcode %#05x, words %08x %08x %08x %08x): %.*s",
+               lowered.error_offset, w[0] & 0xfff, w[0], w[1], w[2], w[3], (int)lowered.error.size(),
                lowered.error.data());
         return nullptr;
     }

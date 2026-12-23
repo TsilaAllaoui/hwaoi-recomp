@@ -4,6 +4,9 @@
 // with the host library. zlib's public uncompress2 ABI uses C unsigned long.
 #pragma once
 #include "hwaoi_observe_guard.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 typedef int (*HwaoiUncompress2)(unsigned char *, unsigned long *, const unsigned char *, unsigned long *);
 static struct {
@@ -16,6 +19,28 @@ static struct {
     int keys_ready;
     PlatMutex keys_lock;
 } hwaoi_inflate = {.keys_lock = PLAT_MUTEX_INIT};
+
+#ifdef _WIN32
+static struct {
+    void *(*alloc)(void);
+    void (*free)(void *);
+    int (*zlib)(void *, const void *, size_t, void *, size_t, size_t *);
+    DWORD local;
+} hwaoi_deflate = {.local = FLS_OUT_OF_INDEXES};
+
+static void WINAPI hwaoi_deflate_free(void *p) { hwaoi_deflate.free(p); }
+
+static void hwaoi_deflate_init(const char *path) {
+    void *lib = plat_lib_open(path);
+    if (!lib) return;
+    hwaoi_deflate.alloc = (__typeof__(hwaoi_deflate.alloc))plat_lib_sym(lib, "libdeflate_alloc_decompressor");
+    hwaoi_deflate.free = (__typeof__(hwaoi_deflate.free))plat_lib_sym(lib, "libdeflate_free_decompressor");
+    hwaoi_deflate.zlib = (__typeof__(hwaoi_deflate.zlib))plat_lib_sym(lib, "libdeflate_zlib_decompress");
+    if (!hwaoi_deflate.alloc || !hwaoi_deflate.free || !hwaoi_deflate.zlib) return;
+    hwaoi_deflate.local = FlsAlloc(hwaoi_deflate_free);
+    if (hwaoi_deflate.local != FLS_OUT_OF_INDEXES) rt_log("native-inflate: libdeflate packet decoder at %s", path);
+}
+#endif
 
 static int hwaoi_inflate_absolute(const char *p) {
 #ifdef _WIN32
@@ -53,6 +78,10 @@ static void hwaoi_inflate_init(const RtModule *mods, int count) {
     hwaoi_inflate.uncompress = (HwaoiUncompress2)plat_lib_sym(lib, "uncompress2");
     const char *(*version)(void) = (const char *(*)(void))plat_lib_sym(lib, "zlibVersion");
     if (!hwaoi_inflate.uncompress || !version) rt_fatal("native-inflate: cannot load zlib uncompress2/version");
+#ifdef _WIN32
+    const char *fast = getenv("HWAOI_LIBDEFLATE_DLL");
+    if (hwaoi_inflate_absolute(fast)) hwaoi_deflate_init(fast);
+#endif
     hwaoi_inflate.mode = mode;
     const char *trace = getenv("HWAOI_NATIVE_INFLATE_TRACE");
     hwaoi_inflate.trace = trace && !strcmp(trace, "1");
@@ -124,6 +153,22 @@ static int hwaoi_inflate_keys(void) {
     return 1;
 }
 
+static int hwaoi_inflate_decode(uint8_t *output, unsigned long size, const uint8_t *packet, unsigned long in) {
+#ifdef _WIN32
+    if (hwaoi_deflate.local != FLS_OUT_OF_INDEXES) {
+        void *d = FlsGetValue(hwaoi_deflate.local);
+        if (!d && (d = hwaoi_deflate.alloc()) && !FlsSetValue(hwaoi_deflate.local, d)) {
+            hwaoi_deflate.free(d);
+            d = NULL;
+        }
+        // A null length pointer requires a complete, exact-sized output, including the zlib checksum.
+        if (d && hwaoi_deflate.zlib(d, packet, in, output, size, NULL) == 0) return 1;
+    }
+#endif
+    unsigned long out = size;
+    return hwaoi_inflate.uncompress(output, &out, packet, &in) == 0 && out == size;
+}
+
 static void hwaoi_inflate_call(Cpu *c) {
     void *host_section = hwaoi_host_section_enter(c);
     uint64_t seq = __atomic_add_fetch(&hwaoi_inflate.entered, 1, __ATOMIC_RELAXED);
@@ -155,8 +200,7 @@ static void hwaoi_inflate_call(Cpu *c) {
     }
     if (trace) rt_log("native-inflate: trace %llu bounds/checksum=%d bytes=%u", (unsigned long long)seq, ok, bytes);
     if (ok) {
-        unsigned long out = sizeof output, in = bytes - 8;
-        ok = hwaoi_inflate.uncompress(output, &out, packet + 8, &in) == 0 && out == sizeof output;
+        ok = hwaoi_inflate_decode(output, sizeof output, packet + 8, bytes - 8);
         // The original one-shot inflate accepts trailing input after stream end.
     }
     if (trace) rt_log("native-inflate: trace %llu decode=%d", (unsigned long long)seq, ok);

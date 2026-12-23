@@ -73,6 +73,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_BILINEAR] = "Bilinear",
     [UI_MENU_SCALE_OFF] = "Off (bilinear)", [UI_MENU_SCALE_FSR1] = "FSR 1 (spatial)",
     [UI_MENU_UPSCALER_FSR4] = "FSR 4 (temporal)",
+    [UI_MENU_UPSCALER_DLSS] = "NVIDIA DLSS",
     [UI_MENU_UPSCALER_FSR4_DESC] = "Off: bilinear scaling to the window. FSR 1: spatial AMD FSR scaling of the finished "
                                    "picture. FSR 4: temporal anti-aliasing and upscaling of the 3D scene from motion "
                                    "vectors (the window scaling stays FSR 1). Needs the FSR library next to the game "
@@ -87,8 +88,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FSR_VERSION] = "FSR version",
     [UI_MENU_FSR_VERSION_DESC] = "Auto uses the newest FSR 4 the GPU supports. FSR 3.1 is AMD's non-ML upscaler, for GPUs without FSR 4 or to compare. Applies after restart.",
     [UI_MENU_FSR_V_AUTO] = "Auto (FSR 4)", [UI_MENU_FSR_V_31] = "FSR 3.1",
-    [UI_MENU_FSR_QUALITY] = "FSR 4 quality",
-    [UI_MENU_FSR_QUALITY_DESC] = "The 3D scene is drawn smaller and upscaled to the output size by FSR. Native: same "
+    [UI_MENU_FSR_QUALITY] = "Temporal quality",
+    [UI_MENU_FSR_QUALITY_DESC] = "FSR or DLSS scales the 3D scene to the output size. Native: same "
                                  "size (anti-aliasing only). Quality, Balanced and Performance draw less and run faster. "
                                  "The recommended way to reach 4K: keep the output at 1920 x 1080 or 2560 x 1440 and "
                                  "raise the window size, or pick 3840 x 2160 output with Quality. Used with the temporal "
@@ -400,6 +401,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1", [UI_MENU_UPSCALER_BILINEAR] = "Билинейное",
     [UI_MENU_SCALE_OFF] = "Выкл. (билинейное)", [UI_MENU_SCALE_FSR1] = "FSR 1 (пространств.)",
     [UI_MENU_UPSCALER_FSR4] = "FSR 4 (временный)",
+    [UI_MENU_UPSCALER_DLSS] = "NVIDIA DLSS",
     [UI_MENU_UPSCALER_FSR4_DESC] = "Выкл.: билинейное масштабирование под окно. FSR 1: пространственное масштабирование "
                                    "готовой картинки. FSR 4: временное сглаживание и апскейл 3D-сцены по векторам "
                                    "движения. Нужна библиотека FSR рядом с игрой (Windows скачивает её у AMD при первом использовании). Переключение на FSR 4 и "
@@ -414,8 +416,8 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_FSR_VERSION] = "Версия FSR",
     [UI_MENU_FSR_VERSION_DESC] = "Авто: новейший FSR 4, который поддерживает GPU. FSR 3.1 - не ML-апскейлер AMD, для GPU без FSR 4 или для сравнения. После перезапуска.",
     [UI_MENU_FSR_V_AUTO] = "Авто (FSR 4)", [UI_MENU_FSR_V_31] = "FSR 3.1",
-    [UI_MENU_FSR_QUALITY] = "Качество FSR 4",
-    [UI_MENU_FSR_QUALITY_DESC] = "3D-сцена рисуется меньше и растягивается FSR до выходного размера. Нативное: тот же "
+    [UI_MENU_FSR_QUALITY] = "Качество временного масштабирования",
+    [UI_MENU_FSR_QUALITY_DESC] = "FSR или DLSS масштабирует 3D-сцену до выходного размера. Нативное: тот же "
                                  "размер (только сглаживание). Остальные режимы быстрее. Рекомендуемый путь к 4K: "
                                  "выход 3840 x 2160 с режимом Качество. Работает с временным апскейлом.",
     [UI_MENU_FSR_Q_NATIVE] = "Нативное", [UI_MENU_FSR_Q_QUALITY] = "Качество", [UI_MENU_FSR_Q_BALANCED] = "Баланс",
@@ -743,6 +745,7 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_SCALE_OFF] = "关闭（双线性）",
     [UI_MENU_SCALE_FSR1] = "FSR 1（空间缩放）",
     [UI_MENU_UPSCALER_FSR4] = "FSR 4（时序缩放）",
+    [UI_MENU_UPSCALER_DLSS] = "NVIDIA DLSS",
     [UI_MENU_UPSCALER_FSR4_DESC] = "关闭时使用双线性窗口缩放。FSR 1 对合成后的画面执行空间缩放。FSR 4 利用运动矢量对 3D 场景执行时序抗锯齿和升采样，窗口仍使用 FSR 1 缩放。Windows 首次使用时会从 AMD 下载运行库。启用或退出 FSR 4 后需要重启。",
     [UI_MENU_NEEDS_FSR4] = "仅在使用 FSR 4 时序缩放时生效。",
     [UI_MENU_SCENE_SHARP] = "游戏内锐化（FSR 4）",
@@ -755,8 +758,8 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_FSR_VERSION_DESC] = "自动使用显卡支持的最新 FSR 4。FSR 3.1 使用非机器学习缩放，可供不支持 FSR 4 的显卡使用，也可用于比较。重启后生效。",
     [UI_MENU_FSR_V_AUTO] = "自动（FSR 4）",
     [UI_MENU_FSR_V_31] = "FSR 3.1",
-    [UI_MENU_FSR_QUALITY] = "FSR 4 画质",
-    [UI_MENU_FSR_QUALITY_DESC] = "FSR 将 3D 场景升采样到输出尺寸。原生档位只做抗锯齿。质量、平衡和性能档位逐步降低内部渲染尺寸。4K 显示可保留 1080p 或 1440p 输出并放大窗口，也可尝试 4K 输出配合质量档位。",
+    [UI_MENU_FSR_QUALITY] = "时序缩放画质",
+    [UI_MENU_FSR_QUALITY_DESC] = "FSR 或 DLSS 将 3D 场景升采样到输出尺寸。原生档位只做抗锯齿。质量、平衡和性能档位逐步降低内部渲染尺寸。4K 显示可保留 1080p 或 1440p 输出并放大窗口，也可尝试 4K 输出配合质量档位。",
     [UI_MENU_FSR_Q_NATIVE] = "原生",
     [UI_MENU_FSR_Q_QUALITY] = "质量",
     [UI_MENU_FSR_Q_BALANCED] = "平衡",

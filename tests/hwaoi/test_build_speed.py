@@ -10,6 +10,26 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_game
+
+
+class PgoOptionsTests(unittest.TestCase):
+    def test_raw_path_and_profile_contents_affect_build_flags(self):
+        with tempfile.TemporaryDirectory(prefix="hwaoi pgo ") as tmp:
+            out = Path(tmp)
+            flags, runtime, link = build_game.pgo_options("gen", out)
+            self.assertIn("/pgo/raw/hwaoi-%p.profraw", flags[0])
+            self.assertTrue((out / "pgo/raw").is_dir())
+            self.assertIn("-DHWAOI_PGO_GEN=1", runtime)
+            self.assertIn("-fprofile-instr-generate", link)
+            profile = out / "combat.profdata"
+            with self.assertRaisesRegex(ValueError, "missing or empty"):
+                build_game.pgo_options(str(profile), out)
+            profile.write_bytes(b"first profile")
+            first, _, _ = build_game.pgo_options(str(profile), out)
+            profile.write_bytes(b"second profile")
+            second, _, _ = build_game.pgo_options(str(profile), out)
+            self.assertEqual(first[0], second[0])
+            self.assertNotEqual(first[1], second[1])
 sys.path.insert(0, str(ROOT / "recomp"))
 import layout
 import gen

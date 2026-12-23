@@ -17,6 +17,7 @@
 // TOTK_ROMFS_MODS; unset or "0" = none. A missing path, a size or hash mismatch or a changed original stops the start.
 // An overlay file is opened when the game opens it; its identity (volume, file id, size, last write) is kept from the
 // start check, and an open that finds another file there stops the game.
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,11 +25,20 @@
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
+#include "fps_profile.h"
 #include "romfs_config.h"
 #include "romfs_path.h"
 #include "platform/platform.h"
 #include "sha256.h"
 #include "romfs_storage.h"
+#ifdef ROMFS_NUP_DIRECT
+#include <zstd.h>
+#endif
+#ifdef ROMFS_UPDATE_PATH
+#define ROMFS_TAIL_SIZE ROMFS_UPDATE_SIZE
+#else
+#define ROMFS_TAIL_SIZE ROMFS_CACHE_SIZE
+#endif
 
 #define NH 65536                     // RomFS handle slots
 #define READ_CHUNK (64u << 20)       // largest single read
@@ -48,6 +58,9 @@ static PlatFile *image;
 #ifdef ROMFS_NUP_MODE
 static PlatFile *cache_image;
 static uint8_t *entry_hashes, *entry_verified;
+#endif
+#ifdef ROMFS_NUP_DIRECT
+static const uint8_t *nup_map[2];
 #endif
 static const uint8_t *image_map;
 static char image_file[2048];
@@ -83,10 +96,18 @@ static int64_t read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
         int cache;
         uint32_t amount;
         uint64_t physical;
-        if (!romfs_storage_route(ROMFS_NUP_SIZE, ROMFS_CACHE_SIZE, off, n, &cache, &physical, &amount)) return -1;
+        if (!romfs_storage_route(ROMFS_NUP_SIZE, ROMFS_TAIL_SIZE, off, n, &cache, &physical, &amount)) return -1;
+        if (!amount) return 0;
+#ifdef ROMFS_NUP_DIRECT
+        assert(nup_map[cache]);
+        mem_thaw((uintptr_t)buf, amount);
+        memcpy(buf, nup_map[cache] + physical, amount);
+        return amount;
+#else
         if (cache) f = cache_image;
         off = physical;
         n = amount;
+#endif
     }
 #endif
     mem_thaw((uintptr_t)buf, n);   // the kernel's write would fail on a frozen page instead of faulting
@@ -130,6 +151,29 @@ static void sha_range(PlatFile *f, uint64_t offset, uint64_t size, char hex[65],
     free(buf);
     hex32(d, hex);
 }
+
+#ifdef ROMFS_NUP_MODE
+static PlatFile *open_checked_nup(const char *path, uint64_t size, const char *header,
+                                  uint64_t toc_offset, uint64_t toc_size, const char *toc) {
+    PlatFile *f = open_read(path);
+    if (!f) rt_fatal("RomFS: source NUP missing: %s", path);
+    if (identity_of(f).size != size) rt_fatal("RomFS: source NUP size changed: %s", path);
+    char digest[65];
+    sha_range(f, 0, 0x80, digest, 0);
+    if (strcmp(digest, header)) rt_fatal("RomFS: source NUP header SHA-256 mismatch: %s", path);
+    sha_range(f, toc_offset, toc_size, digest, 0);
+    if (strcmp(digest, toc)) rt_fatal("RomFS: source NUP TOC SHA-256 mismatch: %s", path);
+    return f;
+}
+
+static void open_nup_source(void) {
+    const char *override = getenv("HWAOI_NUP_PATH");
+    need(snprintf(image_file, sizeof image_file, "%s", override && *override ? override : ROMFS_NUP_PATH) <
+         (int)sizeof image_file, "NUP path");
+    image = open_checked_nup(image_file, ROMFS_NUP_SIZE, ROMFS_NUP_HEADER_SHA256,
+                             ROMFS_NUP_TOC_OFFSET, ROMFS_NUP_TOC_SIZE, ROMFS_NUP_TOC_SHA256);
+}
+#endif
 
 // ---- full image verification with a proof file
 typedef struct { char magic[16], sha256[65]; uint8_t pad[7]; Identity id; } RomfsProof;
@@ -175,10 +219,223 @@ static void verify_image(const char *dir) {
 // screens between scenes). Now entries are verified under one of VERIFY_STRIPES locks, and romfs-verified.bin beside
 // the index remembers which entries passed for this exact NUP, cache and hash table (identities as in the image proof
 // above); a changed NUP, cache or build starts over. TOTK_ROMFS_VERIFY=force ignores the record.
-#define VERIFY_STRIPES 64
+#define VERIFY_STRIPES 256
 static PlatMutex verify_stripes[VERIFY_STRIPES];
 static char verified_file[2100];
 static volatile int64_t verify_ns, verify_bytes, verify_count;
+static volatile int32_t verified_dirty;
+static PlatEvent verified_pending;
+static int verified_async;
+static void schedule_verification_save(void);
+#ifdef ROMFS_NUP_DIRECT
+typedef struct {
+    uint8_t *bytes;
+    ZSTD_DCtx *stream;
+    size_t consumed, ready, capacity;
+    unsigned refs;
+} Decoded;
+static Decoded *decoded;
+
+#define DECODED_IDLE_LIMIT (64u << 20)
+typedef struct { uint64_t index, cost; Decoded state; } IdleDecoded;
+static IdleDecoded decoded_idle[32];
+static unsigned decoded_idle_count;
+static uint64_t decoded_idle_bytes;
+static PlatMutex decoded_idle_lock = PLAT_MUTEX_INIT;
+
+static void free_decoded(Decoded *d) {
+    free(d->bytes);
+    ZSTD_freeDCtx(d->stream);
+}
+
+static void take_idle_decoded(uint64_t i, Decoded *d) {
+    plat_mutex_lock(&decoded_idle_lock);
+    for (unsigned j = 0; j < decoded_idle_count; j++) {
+        if (decoded_idle[j].index != i) continue;
+        *d = decoded_idle[j].state;
+        decoded_idle_bytes -= decoded_idle[j].cost;
+        decoded_idle_count--;
+        memmove(&decoded_idle[j], &decoded_idle[j + 1], (decoded_idle_count - j) * sizeof decoded_idle[0]);
+        break;
+    }
+    plat_mutex_unlock(&decoded_idle_lock);
+}
+
+static void keep_idle_decoded(uint64_t i, Decoded *d) {
+    size_t cost = d->capacity + (d->stream ? ZSTD_sizeof_DCtx(d->stream) : 0);
+    if (!d->ready || cost > DECODED_IDLE_LIMIT) {
+        free_decoded(d);
+        return;
+    }
+    plat_mutex_lock(&decoded_idle_lock);
+    unsigned evicted = 0;
+    while (decoded_idle_count - evicted == sizeof decoded_idle / sizeof decoded_idle[0] ||
+           decoded_idle_bytes + cost > DECODED_IDLE_LIMIT) {
+        decoded_idle_bytes -= decoded_idle[evicted].cost;
+        free_decoded(&decoded_idle[evicted++].state);
+    }
+    if (evicted) {
+        decoded_idle_count -= evicted;
+        memmove(decoded_idle, decoded_idle + evicted, decoded_idle_count * sizeof decoded_idle[0]);
+    }
+    decoded_idle[decoded_idle_count++] = (IdleDecoded){i, cost, *d};
+    decoded_idle_bytes += cost;
+    assert(decoded_idle_bytes <= DECODED_IDLE_LIMIT);
+    plat_mutex_unlock(&decoded_idle_lock);
+}
+
+static void map_nup_sources(void *param) {
+    (void)param;
+    open_nup_source();
+    nup_map[0] = plat_file_map(image);
+    need(nup_map[0] != NULL, "cannot map the source NUP for direct reads");
+#ifdef ROMFS_UPDATE_PATH
+    const char *override = getenv("HWAOI_UPDATE_NUP_PATH");
+    cache_image = open_checked_nup(override && *override ? override : ROMFS_UPDATE_PATH, ROMFS_UPDATE_SIZE,
+                                   ROMFS_UPDATE_HEADER_SHA256, ROMFS_UPDATE_TOC_OFFSET, ROMFS_UPDATE_TOC_SIZE,
+                                   ROMFS_UPDATE_TOC_SHA256);
+    nup_map[1] = plat_file_map(cache_image);
+    need(nup_map[1] != NULL, "cannot map the update NUP for direct reads");
+#endif
+}
+
+static void direct_sources(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    plat_once(&once, map_nup_sources, NULL);
+}
+
+static const uint8_t *nup_member_source(uint64_t offset, uint64_t size, uint64_t stored) {
+    uint64_t bytes = stored ? stored : size, physical;
+    uint32_t amount;
+    int update;
+    need(size <= (512u << 20) && bytes <= (512u << 20) &&
+         romfs_storage_route(ROMFS_NUP_SIZE, ROMFS_TAIL_SIZE, offset, (uint32_t)bytes, &update, &physical, &amount) &&
+         amount == bytes, "invalid NUP member extent");
+    if (!bytes) return NULL;
+    return nup_map[update] + physical;
+}
+
+static uint8_t *read_nup_member(const char *name, uint64_t offset, uint64_t size, uint64_t stored) {
+    const uint8_t *src = nup_member_source(offset, size, stored);
+    uint8_t *data = malloc(size ? (size_t)size : 1);
+    need(data != NULL, "NUP member allocation");
+    if (!size) return data;
+    if (!stored) memcpy(data, src, (size_t)size);
+    else if (ZSTD_getFrameContentSize(src, (size_t)stored) != size ||
+             ZSTD_findFrameCompressedSize(src, (size_t)stored) != stored ||
+             ZSTD_decompress(data, (size_t)size, src, (size_t)stored) != size)
+        rt_fatal("NUP member %s failed Zstandard decoding", name);
+    return data;
+}
+
+static uint64_t compressed_size(uint64_t i) {
+    uint64_t n;
+    memcpy(&n, entry_hashes + file_count * 32 + i * sizeof n, sizeof n);
+    return n;
+}
+
+static uint8_t *decode_entry(uint64_t i, Entry e, uint64_t stored) {
+    uint8_t *bytes = read_nup_member(entry_name(e), e.offset, e.size, stored);
+    uint8_t hash[32];
+    rt_sha256(bytes, (size_t)e.size, hash);
+    if (memcmp(hash, entry_hashes + i * 32, sizeof hash))
+        rt_fatal("RomFS entry %s failed SHA-256", entry_name(e));
+    return bytes;
+}
+
+static void retain_decoded(uint64_t i, uint64_t stored) {
+    PlatMutex *m = &verify_stripes[i % VERIFY_STRIPES];
+    plat_mutex_lock(m);
+    Decoded *d = &decoded[i];
+    int verified = 0;
+    if (!__atomic_load_n(&d->refs, __ATOMIC_RELAXED)) {
+        take_idle_decoded(i, d);
+        if (!d->bytes && !entry_verified[i]) {
+            Entry e = entry(i);
+            d->bytes = decode_entry(i, e, stored);
+            d->ready = d->capacity = (size_t)e.size;
+            __atomic_store_n(&entry_verified[i], 1, __ATOMIC_RELEASE);
+            verified = 1;
+        }
+    }
+    __atomic_add_fetch(&d->refs, 1, __ATOMIC_RELAXED);
+    plat_mutex_unlock(m);
+    if (verified) schedule_verification_save();
+}
+
+// Like raw extents, partial reads reuse only a proof for this exact NUP identity and hash table.
+// Lichii's NUP container also extends decoded prefixes as reads arrive.
+static void extend_decoded(Decoded *d, Entry e, size_t stored, size_t end) {
+    if (!d->stream && end > e.size / 2) {
+        d->bytes = read_nup_member(entry_name(e), e.offset, e.size, stored);
+        d->ready = d->capacity = (size_t)e.size;
+        return;
+    }
+    const uint8_t *src = nup_member_source(e.offset, e.size, stored);
+    if (!d->stream) {
+        d->stream = ZSTD_createDCtx();
+        need(d->stream && ZSTD_getFrameContentSize(src, stored) == e.size, "direct NUP stream header");
+    }
+    size_t target = (end + 0x3ffffu) & ~(size_t)0x3ffffu;
+    if (target > e.size) target = (size_t)e.size;
+    if (d->capacity < target) {
+        size_t capacity = d->capacity * 2 > target ? d->capacity * 2 : target;
+        if (capacity > e.size) capacity = (size_t)e.size;
+        uint8_t *bytes = realloc(d->bytes, capacity);
+        need(bytes != NULL, "direct NUP stream allocation");
+        d->bytes = bytes;
+        d->capacity = capacity;
+    }
+    ZSTD_inBuffer in = {src, stored, d->consumed};
+    ZSTD_outBuffer out = {d->bytes, target, d->ready};
+    size_t result;
+    do {
+        size_t before_in = in.pos, before_out = out.pos;
+        result = ZSTD_decompressStream(d->stream, &out, &in);
+        if (ZSTD_isError(result) || (result && in.pos == before_in && out.pos == before_out))
+            rt_fatal("NUP member %s failed Zstandard streaming decode", entry_name(e));
+    } while (result && (out.pos < target || target == e.size));
+    if (!result) {
+        need(in.pos == stored && out.pos == e.size, "direct NUP stream extent");
+        ZSTD_freeDCtx(d->stream);
+        d->stream = NULL;
+    }
+    d->consumed = in.pos;
+    d->ready = out.pos;
+}
+
+static void read_decoded(uint64_t i, uint64_t offset, void *buffer, size_t size) {
+    PlatMutex *m = &verify_stripes[i % VERIFY_STRIPES];
+    plat_mutex_lock(m);
+    Decoded *d = &decoded[i];
+    size_t end = (size_t)offset + size;
+    if (d->ready < end) {
+        Entry e = entry(i);
+        extend_decoded(d, e, (size_t)compressed_size(i), end);
+        if (rt_trace & RT_TRACE_FS && !offset && d->ready < e.size)
+            rt_log("RomFS: decoded %zu of %llu bytes for %s", d->ready, (unsigned long long)e.size, entry_name(e));
+    }
+    assert(d->ready >= end);
+    mem_thaw((uintptr_t)buffer, size);
+    memcpy(buffer, d->bytes + offset, size);
+    plat_mutex_unlock(m);
+}
+
+static void release_decoded(uint64_t i) {
+    PlatMutex *m = &verify_stripes[i % VERIFY_STRIPES];
+    plat_mutex_lock(m);
+    Decoded *d = &decoded[i];
+    assert(__atomic_load_n(&d->refs, __ATOMIC_RELAXED));
+    if (!__atomic_sub_fetch(&d->refs, 1, __ATOMIC_RELAXED)) {
+        if (rt_trace & RT_TRACE_FS && d->stream)
+            rt_log("RomFS: closed after decoding %zu of %llu bytes for %s", d->ready,
+                   (unsigned long long)entry(i).size, entry_name(entry(i)));
+        keep_idle_decoded(i, d);
+        *d = (Decoded){0};
+    }
+    plat_mutex_unlock(m);
+}
+#endif
 typedef struct {
     char magic[16];
     uint8_t hashes_sha256[32];
@@ -186,6 +443,7 @@ typedef struct {
     uint64_t count;
 } VerifiedHeader;   // followed by count bytes, 1 = verified
 _Static_assert(sizeof(VerifiedHeader) == 16 + 32 + 2 * sizeof(Identity) + 8, "verified record layout");
+static VerifiedHeader verified_source;
 
 static void verified_header(VerifiedHeader *h) {
     memset(h, 0, sizeof *h);
@@ -196,23 +454,22 @@ static void verified_header(VerifiedHeader *h) {
         h->hashes_sha256[i] = (uint8_t)v;
     }
     h->nup = identity_of(image);
-    h->cache = identity_of(cache_image);
+    if (cache_image) h->cache = identity_of(cache_image);
     h->count = file_count;
 }
 
 static void verified_load(void) {
     need(snprintf(verified_file, sizeof verified_file, "%s/romfs-verified.bin", index_dir) < (int)sizeof verified_file,
          "verification record path");
+    verified_header(&verified_source);
     const char *mode = cfg_get("TOTK_ROMFS_VERIFY");
     if (mode && !strcmp(mode, "force")) return;
     uint64_t size = 0;
     uint8_t *data = plat_file_read(verified_file, &size);
     if (!data) return;
-    VerifiedHeader want;
-    verified_header(&want);
     uint64_t n = 0;
-    if (size == sizeof want + file_count && !memcmp(data, &want, sizeof want)) {
-        for (uint64_t i = 0; i < file_count; i++) n += entry_verified[i] = data[sizeof want + i] == 1;
+    if (size == sizeof verified_source + file_count && !memcmp(data, &verified_source, sizeof verified_source)) {
+        for (uint64_t i = 0; i < file_count; i++) n += entry_verified[i] = data[sizeof verified_source + i] == 1;
         rt_log("RomFS: %llu of %llu entries already verified for this NUP (%s)", (unsigned long long)n,
                (unsigned long long)file_count, verified_file);
     } else {
@@ -224,10 +481,14 @@ static void verified_load(void) {
 static void verified_save(void) {   // under no stripe lock; writes are whole-file and atomic
     static PlatMutex save_lock = PLAT_MUTEX_INIT;
     plat_mutex_lock(&save_lock);
+    if (!plat_xchg32(&verified_dirty, 0)) {
+        plat_mutex_unlock(&save_lock);
+        return;
+    }
     size_t n = sizeof(VerifiedHeader) + (size_t)file_count;
     uint8_t *data = malloc(n);
     if (data) {
-        verified_header((VerifiedHeader *)data);
+        memcpy(data, &verified_source, sizeof verified_source);
         for (uint64_t i = 0; i < file_count; i++) data[sizeof(VerifiedHeader) + i] = __atomic_load_n(&entry_verified[i], __ATOMIC_ACQUIRE);
         if (!plat_file_write_atomic(verified_file, data, n)) rt_log("RomFS: cannot write %s", verified_file);
         free(data);
@@ -235,7 +496,37 @@ static void verified_save(void) {   // under no stripe lock; writes are whole-fi
     plat_mutex_unlock(&save_lock);
 }
 
-static void verify_entry(uint64_t i) {
+static void verified_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_event_wait(&verified_pending);
+        plat_sleep_ms(80);   // Group checks from the same burst of asset opens into one durable write.
+        plat_event_reset(&verified_pending);
+        verified_save();
+    }
+}
+
+static void schedule_verification_save(void) {
+    plat_xchg32(&verified_dirty, 1);
+    if (verified_async) plat_event_set(&verified_pending);
+    else verified_save();
+}
+
+static void hash_entry(uint64_t i, Entry e, char hex[65]) {
+#ifdef ROMFS_NUP_DIRECT
+    uint64_t stored = compressed_size(i);
+    if (stored) {
+        free(decode_entry(i, e, stored));
+        hex32(entry_hashes + i * 32, hex);
+        return;
+    }
+#else
+    (void)i;
+#endif
+    sha_range(image, e.offset, e.size, hex, 0);
+}
+
+static void verify_entry(uint64_t i, int schedule_save) {
     need(i < file_count, "hash entry index");
     if (__atomic_load_n(&entry_verified[i], __ATOMIC_ACQUIRE)) return;
     PlatMutex *m = &verify_stripes[i % VERIFY_STRIPES];
@@ -246,7 +537,7 @@ static void verify_entry(uint64_t i) {
         char expected[65], actual[65];
         hex32(entry_hashes + i * 32, expected);
         double t0 = now_s();
-        sha_range(image, e.offset, e.size, actual, 0);
+        hash_entry(i, e, actual);
         if (strcmp(expected, actual)) rt_fatal("RomFS entry %s failed SHA-256", entry_name(e));
         int64_t ns = (int64_t)((now_s() - t0) * 1e9);
         int64_t total_ns = plat_add64(&verify_ns, ns), total = plat_add64(&verify_bytes, (int64_t)e.size);   // new totals
@@ -255,48 +546,101 @@ static void verify_entry(uint64_t i) {
             rt_log("RomFS: first-open verification of %s (%.1f MiB) took %.0f ms; this run %lld entries, %.2f GiB in %.1f s",
                    entry_name(e), e.size / 1048576.0, ns / 1e6, (long long)count, total / 1073741824.0, total_ns / 1e9);
         __atomic_store_n(&entry_verified[i], 1, __ATOMIC_RELEASE);
+        plat_xchg32(&verified_dirty, 1);
         fresh = 1;
     }
     plat_mutex_unlock(m);
-    if (fresh) verified_save();
+    if (fresh && schedule_save) schedule_verification_save();
 }
 
 static void open_nup_storage(const char *dir) {
-    const char *override = getenv("HWAOI_NUP_PATH");
-    need(snprintf(image_file, sizeof image_file, "%s", override && *override ? override : ROMFS_NUP_PATH) <
-         (int)sizeof image_file, "NUP path");
-    image = open_read(image_file);
-    need(image != NULL, "source NUP missing");
-    need(identity_of(image).size == ROMFS_NUP_SIZE, "source NUP size changed");
     char path[2100], digest[65];
+#ifdef ROMFS_NUP_DIRECT
+    (void)dir;
+    direct_sources();
+    decoded = calloc(file_count ? (size_t)file_count : 1, sizeof *decoded);
+    need(decoded != NULL, "direct RomFS entry table");
+    const unsigned metadata_bytes = 40;
+#else
+    open_nup_source();
     need(snprintf(path, sizeof path, "%s/cache.bin", dir) < (int)sizeof path, "cache path");
     cache_image = open_read(path);
     need(cache_image != NULL && identity_of(cache_image).size == ROMFS_CACHE_SIZE, "RomFS cache missing or truncated");
-    sha_range(image, 0, 0x80, digest, 0);
-    need(!strcmp(digest, ROMFS_NUP_HEADER_SHA256), "source NUP header SHA-256");
-    sha_range(image, ROMFS_NUP_TOC_OFFSET, ROMFS_NUP_TOC_SIZE, digest, 0);
-    need(!strcmp(digest, ROMFS_NUP_TOC_SHA256), "source NUP TOC SHA-256");
+    const unsigned metadata_bytes = 32;
+#endif
     need(snprintf(path, sizeof path, "%s/romfs-hashes.bin", index_dir) < (int)sizeof path, "entry hash path");
     uint64_t bytes;
     entry_hashes = plat_file_read(path, &bytes);
-    need(entry_hashes && bytes == file_count * 32, "entry hash table size");
+    need(entry_hashes && bytes == file_count * metadata_bytes, "entry metadata table size");
     uint8_t hash[32];
     rt_sha256(entry_hashes, (size_t)bytes, hash);
     hex32(hash, digest);
     need(!strcmp(digest, ROMFS_HASHES_SHA256), "entry hash table SHA-256");
+#ifdef ROMFS_NUP_DIRECT
+    for (uint64_t i = 0; i < file_count; i++) {
+        Entry e = entry(i);
+        uint64_t stored = compressed_size(i);
+        uint64_t end = e.offset < ROMFS_NUP_SIZE ? ROMFS_NUP_SIZE : ROMFS_IMAGE_SIZE;
+        need(e.offset <= end && (stored ? stored : e.size) <= end - e.offset &&
+             (!stored || (stored <= (512u << 20) && e.size && e.size <= (512u << 20))), "direct NUP entry bounds");
+    }
+#endif
     entry_verified = calloc(file_count ? (size_t)file_count : 1, 1);
     need(entry_verified != NULL, "entry verification allocation");
     verified_load();
     const char *mode = cfg_get("TOTK_ROMFS_VERIFY");
     if (mode && (!strcmp(mode, "full") || !strcmp(mode, "force"))) {
+#ifndef ROMFS_NUP_DIRECT
         sha_range(cache_image, 0, ROMFS_CACHE_SIZE, digest, 1);
         need(!strcmp(digest, ROMFS_CACHE_SHA256), "cache SHA-256");
-        for (uint64_t i = 0; i < file_count; i++) verify_entry(i);
+#endif
+        for (uint64_t i = 0; i < file_count; i++) verify_entry(i, 0);
+        verified_save();
+        rt_log("RomFS: all %llu asset checks passed", (unsigned long long)file_count);
+    } else {
+        plat_event_init(&verified_pending, 1, 0);
+        verified_async = plat_thread_spawn(verified_worker, NULL, "RomFS proof", 0);
     }
+#ifdef ROMFS_NUP_DIRECT
+    rt_log("RomFS direct NUP mounted: %llu files; compressed extents decoded in memory", (unsigned long long)file_count);
+#else
     rt_log("RomFS NUP/cache mounted: %llu files; payload SHA-256 checked on first open; no full-image copy",
            (unsigned long long)file_count);
+#endif
 }
 #endif
+
+void romfs_flush_verification(void) {
+#ifdef ROMFS_NUP_MODE
+    verified_save();
+#endif
+}
+
+int romfs_uses_nup_exefs(const char *source) {
+#ifdef ROMFS_NUP_DIRECT
+    return !strcmp(source, ROMFS_NUP_PATH);
+#else
+    (void)source;
+    return 0;
+#endif
+}
+
+uint8_t *romfs_read_exefs(const char *source, const char *name, size_t *len) {
+#ifdef ROMFS_NUP_DIRECT
+    if (!romfs_uses_nup_exefs(source)) return NULL;
+    static const struct { const char *name; uint64_t offset, size, stored; } files[] = {ROMFS_NUP_EXEFS};
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        if (strcmp(name, files[i].name)) continue;
+        direct_sources();
+        *len = (size_t)files[i].size;
+        return read_nup_member(name, files[i].offset, files[i].size, files[i].stored);
+    }
+    rt_fatal("NUP ExeFS member missing: %s", name);
+#else
+    (void)source; (void)name; (void)len;
+    return NULL;
+#endif
+}
 
 // ---- index lookup
 static uint64_t lower(const char *name) {
@@ -382,7 +726,11 @@ static int overlay_load(const char *dir, int optional) {
         Entry e = {0};
         if (known) {
             e = entry(i);
+#ifdef ROMFS_NUP_MODE
+            hash_entry(i, e, hex);
+#else
             sha_range(image, e.offset, e.size, hex, 0);
+#endif
             if (strcmp(hex, orig)) BAD("RomFS overlay: the original of %s has SHA-256 %s, %s/manifest.tsv says %s",
                                        name, hex, dir, orig);
         } else {
@@ -477,8 +825,21 @@ static void heapdef_overlay(void) {
         if (overlays[k].index == i) base = &overlays[k];
     PlatFile *f = base ? open_read(base->path) : image;
     uint64_t off = base ? 0 : entry(i).offset, n = base ? base->size : entry(i).size;
-    void *in = n && n < (16u << 20) && f ? malloc((size_t)n) : NULL;
-    int ok = in && read_at(f, in, (uint32_t)n, off) == (int64_t)n;
+    void *in = NULL;
+    int ok = 0;
+    if (n && n < (16u << 20) && f) {
+#ifdef ROMFS_NUP_DIRECT
+        uint64_t stored = base ? 0 : compressed_size(i);
+        if (stored) {
+            in = decode_entry(i, entry(i), stored);
+            ok = 1;
+        } else
+#endif
+        {
+            in = malloc((size_t)n);
+            ok = in && read_at(f, in, (uint32_t)n, off) == (int64_t)n;
+        }
+    }
     if (base && f) plat_file_close(f);
     void *out = NULL;
     size_t out_n = 0;
@@ -623,9 +984,11 @@ static void load_index(void) {
     const char *previous = NULL;
     for (uint64_t i = 0; i < file_count; i++) {
         Entry e = entry(i);
+#ifndef ROMFS_NUP_DIRECT
         need(e.offset <= ROMFS_IMAGE_SIZE && e.size <= ROMFS_IMAGE_SIZE - e.offset, "file bounds");
 #ifdef ROMFS_NUP_MODE
         need(e.offset >= ROMFS_NUP_SIZE || e.size <= ROMFS_NUP_SIZE - e.offset, "file crosses storage boundary");
+#endif
 #endif
         need(e.name < index_size - strings_offset && e.len > 1 && e.len <= index_size - strings_offset - e.name,
              "name bounds");
@@ -702,6 +1065,24 @@ const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size) {
 
 const char *romfs_image_path(void) { return image_file; }
 
+int romfs_entry_compressed(uint64_t i) {
+#ifdef ROMFS_NUP_DIRECT
+    return i < file_count && compressed_size(i) != 0;
+#else
+    (void)i;
+    return 0;
+#endif
+}
+
+int romfs_entry_in_image(uint64_t i) {
+    if (i >= file_count || romfs_entry_compressed(i)) return 0;
+#ifdef ROMFS_NUP_MODE
+    return entry(i).offset < ROMFS_NUP_SIZE;
+#else
+    return 1;
+#endif
+}
+
 size_t romfs_overlay_count(void) { return noverlay; }
 
 const char *romfs_overlay(size_t k, const char **file, uint64_t *size, int *is_added) {
@@ -767,7 +1148,14 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     if (i == UINT64_MAX) return romfs_open_result(path, mode, out, FS_R_PATH_NOT_FOUND);
     uint32_t ov = overlay_slot(i);
 #ifdef ROMFS_NUP_MODE
-    if (!ov) verify_entry(i);
+    if (!ov) {
+#ifdef ROMFS_NUP_DIRECT
+        uint64_t stored = compressed_size(i);
+        if (stored) retain_decoded(i, stored);
+        else
+#endif
+            verify_entry(i, 1);
+    }
 #endif
     PlatFile *f = NULL;
     if (ov) {
@@ -794,15 +1182,14 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
 
 // The handle's index row (an added file's is empty: its bytes are all in its overlay), and where its bytes come from:
 // the overlay file, or the original's range of the image.
-static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint64_t *size) {
+static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint64_t *size, uint64_t *index) {
     if (!romfs_handle(h)) return 0;
     uint64_t j = h - ROMFS_HANDLE_BASE;
-    plat_mutex_lock_shared(&lock);
     uint64_t i = handles[j];
     uint32_t ov = handle_ovl[j];
     PlatFile *of = handle_file[j];
-    plat_mutex_unlock_shared(&lock);
     if (!i) return 0;
+    if (index) *index = i - 1;
     if (ov) {
         *f = of;
         *base = 0;
@@ -816,12 +1203,47 @@ static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint64_t *siz
     return 1;
 }
 
+#ifdef ROMFS_NUP_DIRECT
+static void trace_nup_read(uint64_t i, uint64_t start, uint64_t offset, uint64_t bytes, int compressed) {
+    if (!start) return;
+    uint64_t ns = plat_now_ns() - start;
+    static volatile int32_t slow_reads;
+    if (ns >= 25000000 && plat_inc32(&slow_reads) <= 128)
+        rt_log("RomFS: %s read %llu bytes at %#llx in %.1f ms: %s", compressed ? "decoded" : "mapped",
+               (unsigned long long)bytes, (unsigned long long)offset, ns / 1e6, entry_name(entry(i)));
+}
+#endif
+
 uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
     PlatFile *f;
-    uint64_t base, fsize;
-    if (!out || offset < 0 || !handle_source(h, &f, &base, &fsize)) return FS_R_INVALID;
-    if ((uint64_t)offset > fsize || (!buffer && size)) return FS_R_INVALID;
+    uint64_t base, fsize, i;
+    if (!out || offset < 0 || (!buffer && size)) return FS_R_INVALID;
+    uint64_t profile_start = fps_profile_on && size ? plat_now_ns() : 0;
+    plat_mutex_lock_shared(&lock);
+    if (!handle_source(h, &f, &base, &fsize, &i) || (uint64_t)offset > fsize) {
+        plat_mutex_unlock_shared(&lock);
+        return FS_R_INVALID;
+    }
     uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0;
+#ifdef ROMFS_NUP_DIRECT
+    uint64_t started = n && f == image && (rt_trace & (RT_TRACE_PERF | RT_TRACE_FS)) ? plat_now_ns() : 0;
+    int compressed = 0;
+    if (n && f == image) {
+        compressed = compressed_size(i) != 0;
+        if (compressed) __atomic_add_fetch(&decoded[i].refs, 1, __ATOMIC_RELAXED);
+    }
+#endif
+    plat_mutex_unlock_shared(&lock);
+#ifdef ROMFS_NUP_DIRECT
+    if (compressed) {
+        read_decoded(i, (uint64_t)offset, buffer, (size_t)n);
+        release_decoded(i);
+        if (profile_start) fps_profile_add(FPS_ROMFS_DECODE, plat_now_ns() - profile_start, n);
+        trace_nup_read(i, started, (uint64_t)offset, n, 1);
+        *out = n;
+        return 0;
+    }
+#endif
     if (f == image && image_map) {
         memcpy(buffer, image_map + base + (uint64_t)offset, (size_t)n);
         done = n;
@@ -832,6 +1254,10 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
         if (r <= 0) rt_fatal("RomFS read failure at %#llx", (unsigned long long)(base + offset + done));
         done += (uint64_t)r;
     }
+#ifdef ROMFS_NUP_DIRECT
+    trace_nup_read(i, started, (uint64_t)offset, done, 0);
+#endif
+    if (profile_start && done) fps_profile_add(FPS_ROMFS_RAW, plat_now_ns() - profile_start, done);
     *out = done;
     return 0;
 }
@@ -839,24 +1265,31 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
 uint32_t romfs_size(int64_t *out, uint64_t h) {
     PlatFile *f;
     uint64_t base, size;
-    if (!out || !handle_source(h, &f, &base, &size)) return FS_R_INVALID;
+    if (!out) return FS_R_INVALID;
+    plat_mutex_lock_shared(&lock);
+    int valid = handle_source(h, &f, &base, &size, NULL);
+    plat_mutex_unlock_shared(&lock);
+    if (!valid) return FS_R_INVALID;
     *out = (int64_t)size;
     return 0;
 }
 
 void romfs_close(uint64_t h) {
-    PlatFile *f;
-    uint64_t base, size;
-    if (!handle_source(h, &f, &base, &size))
+    if (!romfs_handle(h))
         rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
     uint64_t j = h - ROMFS_HANDLE_BASE;
     plat_mutex_lock(&lock);
+    uint64_t i = handles[j];
+    if (!i) rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
     PlatFile *of = handle_ovl[j] ? handle_file[j] : NULL;
     handles[j] = 0;
     handle_ovl[j] = 0;
     handle_file[j] = NULL;
     plat_mutex_unlock(&lock);
     if (of) plat_file_close(of);
+#ifdef ROMFS_NUP_DIRECT
+    else if (compressed_size(i - 1)) release_decoded(i - 1);
+#endif
 }
 
 uint32_t romfs_entry_type(int *out, const char *path) {

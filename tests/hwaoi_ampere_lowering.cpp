@@ -26,7 +26,7 @@ struct Machine {
     std::array<u32, 768> r{};
     std::array<bool, 7> p{};
     u32 constant = 0;
-    u32 active_lanes = ~0U;
+    u32 active_lanes = ~0U, lane_id = 0;
     std::array<u32, 32> lane_values{};
     u32 shared_value = 0;
     bool carry_flag = false;
@@ -116,6 +116,10 @@ struct Machine {
                 value = aa * bb + (mode == 0 ? read(c) : mode == 1 ? read(c) & 0xffff : read(c) >> 16);
             }
             else if ((top & ~1U) == 0x50d8) value = active_lanes;
+            else if (top == 0xf0c8) {
+                check(((word >> 20) & 255) == 0, "S2R fixture reads only the lane id");
+                value = lane_id;
+            }
             else if ((word >> 52) == 0xef1) value = lane_values.at((word >> 20) & 31);
             else if ((word >> 56) == 4) value = read(a) & imm;
             else if ((top & ~7U) == 0x5c40) {
@@ -324,6 +328,51 @@ int main() try {
         m.run(lower(op(0x3c4, 7, 3, 0, 0x10000)));
         check(m.r[223] == expected, "REDUX MIN excludes inactive zero-valued lanes"); ++checks;
     }
+    for (u32 active : {1U, 0x55555555U, ~0U}) for (u32 pred : {1U, 9U}) {
+        Machine m; m.active_lanes = active; m.p[1] = true;
+        for (u32 i = 0; i < 246; ++i) m.r[i] = 0x12340000 + i;
+        auto before = m.r;
+        m.run(lower(op(0xf55, 15, 26, 0, 0, pred)));
+        before[15] = pred == 1 ? active : before[15];
+        check(m.r == before, "BMOV R, MACTIVE saves the executing lanes only into its destination");
+        m.run(lower(op(0xf56, 15, 26, 0, 0x00100000, pred)));
+        m.run(lower(op(0xf56, 15, 26, 0, 0, pred)));
+        check(m.r == before && m.p[1], "BMOV MACTIVE writes (PQUAD widen, restore) change no register"); ++checks;
+    }
+    check(lower(op(0xf56, 15, 26, 0, 0x00100000)).instructions.size() == lower(op(0x945)).instructions.size(),
+          "BMOV MACTIVE write emits nothing, as BSSY"); ++checks;
+    for (Instruction bad : {op(0xf55, 15, 3), op(0xf55, 15, 26, 1), op(0xf55, 15, 26, 0, 0x00100000),
+                            op(0xf56, 15, 25), op(0xf56, 15, 26, 0, 0x00200000), op(0xf56, 15, 26, 0, 1)})
+        check(!lower(bad), "other BMOV special registers and modes rejected"), ++checks;
+    {
+        auto plain = lower(op(0x822, 12, 12, 0xcc, 0x49)), ndv = lower(op(0x822, 12, 12, 0xcc, 0x2049));
+        check(bool(plain) && bool(ndv) && ndv.instructions.size() == plain.instructions.size() &&
+              ndv.instructions[0] == (plain.instructions[0] | u64{1} << 38) &&
+              (ndv.instructions[0] >> 20 & 255) == 0x49, "FSWZADD .NDV is Maxwell bit 38, sum unchanged"); ++checks;
+        check(!lower(op(0x822, 12, 12, 0xcc, 0x12049)) && !lower(op(0x822, 12, 12, 0xcc, 0x6049)),
+              "FSWZADD FTZ and rounding remain rejected"); ++checks;
+        // 3D TEX.NDV of R74/R12 (x,y | z) into R12.x, as captured from a shipped fragment stage.
+        auto tex = lower(op(0xb60, 12, 74, 0x5080120c, 0x001e01ff)), tex_ndv = lower(op(0xb60, 12, 74, 0x5080120c, 0x001e21ff));
+        check(bool(tex) && bool(tex_ndv) && tex.instructions.size() == tex_ndv.instructions.size(), "TEX .NDV accepted");
+        u32 texs = 0;
+        for (size_t i = 0; i < tex.instructions.size(); ++i) {
+            const bool sample = tex.instructions[i] >> 56 == 0xc0;
+            texs += sample && ((tex.instructions[i] >> 28) & 7) == 4;
+            check(tex_ndv.instructions[i] == (tex.instructions[i] | u64{sample} << 35), "TEX .NDV is Maxwell bit 35 only");
+        }
+        check(texs == 1, "3D TEX lowers to one Maxwell 3D sample"); ++checks;
+    }
+    for (u32 lanes : {1U, 2U, 4U, 8U, 6U}) for (u32 lane = 0; lane < 8; ++lane) for (u32 pred : {1U, 9U}) {
+        Machine m; m.lane_id = lane; m.p[1] = true;
+        for (u32 i = 0; i < 246; ++i) m.r[i] = 0x12340000 + i * 0x01010101U;
+        auto before = m.r;
+        m.run(lower(op(0x202, 16, 0, 12, lanes << 8, pred)));
+        if (pred == 1 && (lanes >> (lane & 3) & 1)) before[16] = before[12];
+        for (u32 i = 0; i < 246; ++i) check(m.r[i] == before[i], "MOV quad lane mask moves only in its lanes");
+        check(m.p[1], "MOV quad lane mask leaves predicates"); ++checks;
+    }
+    check(!lower(op(0x202, 16, 0, 12, 0)) && !lower(op(0x802, 16, 0, 5, 0x100)) &&
+          !lower(op(0xa02, 16, 0, 0, 0x100)), "empty lane mask and masked immediate/constant MOV rejected"); ++checks;
     for (u32 half : {0x3c00U, 0x4300U, 0xc300U}) for (bool high : {false, true}) {
         Machine m; m.r[3] = high ? (half << 16) | 0x4900 : 0x49000000 | half;
         m.run(lower(op(0x305, 4, 0, 3 | (high ? 1U << 28 : 0), 0x0010f100)));

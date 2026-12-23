@@ -68,8 +68,9 @@ def main():
 
     if 'static VkCommandBuffer split_impl(' in sync:
         # Follow the real shared split/submit lifecycle while retaining older-source RED comparisons.
-        sync_functions = functions('vk_sync.c', ('claim_slot', 'take_slot', 'split_impl', 'vk_sync_split',
-                                                'vk_sync_submit_record'))
+        slot_helpers = ('reclaim_slots',) if 'static void reclaim_slots(' in sync else ()
+        sync_functions = functions('vk_sync.c', slot_helpers + ('claim_slot', 'take_slot', 'split_impl', 'vk_sync_split',
+                                                               'vk_sync_submit_record'))
         sync_functions += '\n' + between(sync, 'typedef struct { const uint64_t *handles; int n; } ReplayHandles;',
                                           'static int record_handles(')
         sync_functions += '\n' + functions('vk_sync.c', ('record_handles', 'vk_sync_submit'))

@@ -8,9 +8,11 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "fps_profile.h"
 #include "memx.h"
 #include "vk.h"
 #include "vk_ffx.h"
+#include "vk_dlss.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -68,7 +70,7 @@ static void mesa_cache_beside_exe(void) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[9];
+    const char *ext[24];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = cfg_bool("TOTK_VK_VALIDATION");
@@ -81,6 +83,7 @@ static int create_instance(void) {
         g_vk.has_swapchain_colorspace = 1;
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     }
+    vk_dlss_instance_exts(ext, &n_ext, sizeof ext / sizeof ext[0]);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "TotK Recomp",
                              .pEngineName = "TotK Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -198,6 +201,7 @@ static int pick_device(void) {
         }
     free(qp);
     rt_log("vk: using gpu %d: %s", best, g_vk.props.deviceName);
+    if (fps_profile_on) fps_profile_device(g_vk.props.deviceName, g_vk.props.driverVersion);
     vk_mem_class_log(&g_vk.props, &g_vk.mem_props);
     return 1;
 }
@@ -234,7 +238,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[40];
+    const char *ext[56];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -274,6 +278,8 @@ static int create_device(void) {
     // FSR's shader extensions (HWAOI_TEMPORAL=fsr, vk_ffx_device_exts) with their features, as far as the driver reports
     // them; the slots after them stay for the ones below
     vk_ffx_device_exts(ep, ne, ext, &n_ext, 32);
+    if (g_vk.props.vendorID == 0x10de)
+        vk_dlss_device_exts(ep, ne, ext, &n_ext, 48);
     for (uint32_t i = 0; i < n_ext; i++) {
         if (!strcmp(ext[i], VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
             CHAIN(coop, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
@@ -397,6 +403,7 @@ static long g_errors_total;     // outlives the device so the probe can print it
 static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
+    vk_dlss_shutdown();
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();
@@ -421,7 +428,7 @@ int vk_init(void) {
     vk_memx_init();
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
-        if (create_instance() && pick_device() && create_device()) g_ready = 1, vk_headroom_start(), vk_ffx_init();
+        if (create_instance() && pick_device() && create_device()) g_ready = 1, vk_headroom_start(), vk_ffx_init(), vk_dlss_init();
         else destroy_all();
     }
     int ok = g_ready;

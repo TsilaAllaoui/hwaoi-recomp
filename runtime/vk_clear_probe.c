@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "host.h"
+#include "nvn_api.h"
+#include "tex.h"
 #include "vk.h"
 
 enum { CW = 8, CH = 6, CL = 3, PIXELS = CW * CH * CL, STENCIL_OFFSET = PIXELS * 4 };
@@ -103,6 +105,56 @@ done:
     return bad;
 }
 
+static int writeback_case(unsigned *checks) {
+    uint64_t base;
+    if (mem_set_heap_size(2 << 20, &base)) return 1;
+    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED,
+                   .mem = (void *)(uintptr_t)base, .size = 2 << 20};
+    tex_t t[2] = {0};
+    VkImage images[2];
+    for (int i = 0; i < 2; i++) {
+        t[i].magic = NVN_TEX_MAGIC;
+        t[i].pool = &pool;
+        t[i].off = i * 0x10000;
+        t[i].mem = pool.mem + t[i].off;
+        t[i].d = (nvn_texdesc){.format = NVN_FORMAT_RGBA8, .target = NVN_TEXTURE_TARGET_2D,
+                             .width = 8, .height = 8, .depth = 1, .levels = 2};
+        nvn_tex_layout(&t[i].d, &t[i].L);
+        if (!t[i].L.size || t[i].L.size > 0x10000) return 1;
+        const VkTexImage *img = vk_texture_get(&t[i]);
+        if (!img || !img->mirrored || img->levels != 2) return 1;
+        images[i] = img->image;
+        vk_texture_gpu_written(&t[i]);
+    }
+    static const VkClearColorValue colors[2][2] = {
+        {{{1, 0, 0, 1}}, {{0, 1, 0, 1}}},
+        {{{0, 0, 1, 1}}, {{1, 1, 0, 1}}},
+    };
+    VkCommandBuffer cb = vk_upload_begin();
+    for (int i = 0; i < 2; i++) {
+        for (int lv = 0; lv < 2; lv++) {
+            VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)lv, 1, 0, 1};
+            vkCmdClearColorImage(cb, images[i], VK_IMAGE_LAYOUT_GENERAL, &colors[i][lv], 1, &range);
+        }
+    }
+    vk_upload_end();
+    vk_texture_write_back(base + 0x10000, 1);
+    if (!vk_texture_cpu_stale(base, 1) || vk_texture_cpu_stale(base + 0x10000, 1)) return 1;
+    vk_texture_gpu_written(&t[1]);
+    vk_texture_write_back(base, 0x20000);
+    if (vk_texture_cpu_stale(base, 0x20000)) return 1;
+    for (int i = 0; i < 2; i++) for (int lv = 0; lv < 2; lv++) {
+        uint8_t pixels[8 * 8 * 4];
+        unsigned edge = 8 >> lv;
+        if (nvn_deswizzle(&t[i].d, (unsigned)lv, 0, t[i].mem, pixels, edge * 4)) return 1;
+        for (unsigned p = 0; p < edge * edge; p++) for (unsigned ch = 0; ch < 4; ch++) {
+            if (pixels[p * 4 + ch] != (uint8_t)(colors[i][lv].float32[ch] * 255)) return 1;
+            (*checks)++;
+        }
+    }
+    return 0;
+}
+
 int probe_vkclear(void) {
     if (!vk_init()) return 1;
     unsigned checks = 0;
@@ -114,6 +166,7 @@ int probe_vkclear(void) {
         0, &format);
     if (!bad && supported == VK_SUCCESS && (format.sampleCounts & VK_SAMPLE_COUNT_4_BIT))
         bad = clear_case(VK_SAMPLE_COUNT_4_BIT, &checks);
+    if (!bad && (bad = writeback_case(&checks))) puts("probe-vkclear: FAIL batched mip and texture write-back");
     vk_mem_shutdown();
     vk_shutdown();
     long errors = vk_validation_errors_total();

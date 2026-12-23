@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "host.h"
+#include "fps_profile.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -17,7 +18,9 @@ static VkCtx context;
 static VkExec X;
 static int x_ready;
 static _Thread_local int x_here;
-static int split_draws, part_start;
+static int split_draws, part_start, part_count;
+static uint64_t readback_calls, readback_bytes, readback_ns, readback_max_ns, readback_16;
+static int readback_diagnostics_on(void) { return 0; }
 static uint64_t part_t0, n_parts, n_subs;
 static PlatMutex sub_lock, st_lock;
 static PlatCond cv_work;
@@ -34,6 +37,10 @@ static VkBufferCopy region;
 static uint8_t gpu[3][256], readback[264];
 unsigned rt_trace;
 int vk_mirror_on;
+int fps_profile_on;
+void fps_profile_add(int kind, uint64_t ns, uint64_t bytes) {
+    (void)kind; (void)ns; (void)bytes; NEED(0);
+}
 
 void rt_fatal(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
@@ -49,6 +56,8 @@ uint64_t perf_begin(void) { return 123; }
 void perf_end(int k, uint64_t t) { (void)k; (void)t; }
 void perf_gpu_wait(uint64_t t) { (void)t; }
 void perf_replay(uint64_t t) { (void)t; }
+unsigned perf_replay_scope_begin(void) { return 0; }
+void perf_replay_scope_end(unsigned previous) { NEED(!previous); }
 uint64_t kern_now_ns(void) { return 456; }
 void vk_sync_start(void) {}
 void vk_mem_dirty_submit(void) {}
@@ -248,7 +257,7 @@ int main(int argc, char **argv) {
         NEED(mirror_begin == expect_recorded && mirror_end == expect_recorded);
         NEED(snapshot_begin == expect_recorded && snapshot_end == expect_recorded);
         NEED(submits == (route == 3 ? 2u : 1u) && waits == (route == 3 ? 1u : 0u) && signals == 1);
-        NEED(!sub_lock.p && !st_lock.p && slots[cur_slot].fence == (route ? 99u : 0u));
+            NEED(!sub_lock.p && !st_lock.p && slots[cur_slot].fence == 99u);
         if (route == 3) NEED(!memcmp(out, gpu[0] + 16, sizeof out) && frees == 1);
     }
     printf("vk prefix CPU: %u checks passed; provider-only, no Vulkan execution\n", checks);

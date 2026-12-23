@@ -18,6 +18,7 @@ void vk_temporal_viewport(float *x, float *y);   // adds this frame's jitter to 
 // game's FSR 1 EASU at a scene smaller than the output) and the dispatch is to be skipped
 int vk_temporal_dispatch(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const int32_t groups[3]);
 void vk_temporal_present(void);   // vk_exec_frame_log: a frame ended
+void vk_temporal_prewarm_dlss(void); // before the guest starts submitting
 // vk_exec_draw.c: bytes [off, off + n) of the uniform block bound at slot (c3 = 0) of stage as the replay sees it now;
 // 0 when unbound or too short
 int vk_exec_ubo_read(const VkExec *ex, int stage, int slot, uint64_t off, void *out, size_t n);

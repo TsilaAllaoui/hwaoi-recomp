@@ -35,9 +35,14 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode);
 uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size);
 uint32_t romfs_size(int64_t *out, uint64_t h);
 void romfs_close(uint64_t h);
+void romfs_flush_verification(void);
 uint32_t romfs_entry_type(int *out, const char *path);
 uint64_t romfs_file_count(void);                           // files in the index (fs_init first)
 const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size);   // path, image offset and size of index row i
+int romfs_entry_compressed(uint64_t i);                   // direct NUP extent decoded on open
+int romfs_entry_in_image(uint64_t i);                     // raw bytes are in the primary image
+int romfs_uses_nup_exefs(const char *source);
+uint8_t *romfs_read_exefs(const char *source, const char *name, size_t *len);
 const char *romfs_image_path(void);                        // the romfs.bin path fs_init opened
 size_t romfs_overlay_count(void);
 int romfs_xbox_prompts_ready(void);                        // romfs-patches-xbox was there at start

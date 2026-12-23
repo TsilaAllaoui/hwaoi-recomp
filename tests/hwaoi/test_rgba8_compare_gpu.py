@@ -52,7 +52,6 @@ static void *stage_mapping;
 static unsigned images_made,images_freed;
 const char *cfg_get(const char *key){(void)key;return NULL;}
 int plat_mem_readable(uint64_t address,uint64_t bytes){return address==(uintptr_t)source_storage && bytes==source_bytes;}
-void rt_log(const char *fmt,...){(void)fmt;}
 typedef struct {VkDeviceMemory memory;} TestAllocation;
 VkResult vmaCreateImage(VmaAllocator allocator,const VkImageCreateInfo *ci,const VmaAllocationCreateInfo *ai,
                        VkImage *image,VmaAllocation *allocation,VmaAllocationInfo *info) {

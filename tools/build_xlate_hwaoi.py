@@ -199,8 +199,11 @@ def build(args):
     output = target_path(args.out, ROOT / "work/build/hwaoi196608")
     require(output.name.startswith("xlate"), "translator deployment folder must start with xlate")
     # Windows: beside the .NET folder (HWAOI_TOOLS, default F:/). Linux: the system dotnet's folder is not writable.
-    cache = dotnet.parent.parent / "NuGet" if WINDOWS else ROOT / "work/toolchain/NuGet"
-    fallback = dotnet.parent / "nuget" if WINDOWS else cache / "empty-feed"
+    tools = os.environ.get("HWAOI_TOOLS")
+    cache = (Path(tools + "/NuGet") if tools else dotnet.parent.parent / "NuGet") if WINDOWS else ROOT / "work/toolchain/NuGet"
+    fallback = dotnet.parent / "nuget"
+    if not WINDOWS or not fallback.is_dir():
+        fallback = cache / "empty-feed"
     for folder in (cache / "packages", cache / "http", cache / "plugins", cache / "cli-home", cache / "empty-feed"):
         folder.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)

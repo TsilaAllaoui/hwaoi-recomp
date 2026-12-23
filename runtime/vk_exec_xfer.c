@@ -509,8 +509,7 @@ static int copy_depth_stencil(VkExec *ex, const p_copy_t2t *p) {
     // https://docs.vulkan.org/refpages/latest/refpages/source/VkImageSubresourceLayers.html
     // https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyImage.html
     VkImageCopy copy = {sub_layers(&s), sub_offset(&s), sub_layers(&d), sub_offset(&d), sub_extent(&s)};
-    vk_exec_pass_end(ex);
-    vk_exec_barrier(ex);
+    vk_exec_transfer_barrier(ex);
     vkCmdCopyImage(ex->cb, si->image, VK_IMAGE_LAYOUT_GENERAL, di->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     ex->recorded++;
     vk_texture_gpu_written(p->dst);
@@ -565,10 +564,9 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     VkMemSpan m;
     if (!buffer_side(ex, &s, p->src, &size, &c, &m)) return;
     vk_mem_count(m.cls, to_image ? VK_MUSE_COPY_SRC : VK_MUSE_GPU_WRITE, size);
-    vk_exec_pass_end(ex);
-    vk_exec_barrier(ex);
     int written = 0;
     if (to_image && s.f.astc_bw && vk_astc_gpu()) {
+        vk_exec_barrier(ex);
         uint32_t wb = (s.w + (uint32_t)s.bw - 1) / (uint32_t)s.bw, hb = (s.h + (uint32_t)s.bh - 1) / (uint32_t)s.bh;
         uint64_t tight_row = (uint64_t)wb * (uint64_t)s.bpb;
         // vk_astc_record takes tight block rows (no row pitch); fall back to the skip warning on non-tight rows or layer strides.
@@ -594,7 +592,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
                 .offset = (VkOffset3D){s.x, s.y, is3d ? s.z + (int32_t)z : 0}
             };
         }
-        written = vk_astc_record(ex->cb, m.buffer, size, ar, (int)s.nz, s.f.astc_bw, s.f.astc_bh, s.f.astc_srgb, s.f.astc_bc,
+        written = vk_astc_record(ex->cb, m.buffer, 0, ar, (int)s.nz, s.f.astc_bw, s.f.astc_bh, s.f.astc_srgb, s.f.astc_bc,
                                  s.img->image, s.aspect, VK_NULL_HANDLE);
         free(ar);
         if (!written) {
@@ -608,6 +606,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
         warn_once(W_FORMAT, "copy of format %#x texture (decoded or expanded on upload): skipped", p->tex->d.format);
         return;
     } else if (to_image) {
+        vk_exec_transfer_barrier(ex);
         vkCmdCopyBufferToImage(ex->cb, m.buffer, s.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
         written = 1;
     } else {
@@ -615,6 +614,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
             warn_once(W_FORMAT, "readback of format %#x texture (decoded or expanded on upload): skipped", p->tex->d.format);
             return;
         }
+        vk_exec_transfer_barrier(ex);
         vkCmdCopyImageToBuffer(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, m.buffer, 1, &c);
         written = 1;
     }
@@ -686,8 +686,7 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
         warn_once(W_COPY, "decoded ASTC copy requires distinct non-bound 2D images, valid views/block regions and equal extents: skipped");
         return 1;
     }
-    vk_exec_pass_end(ex);
-    vk_exec_barrier(ex);
+    vk_exec_transfer_barrier(ex);
     VkImageCopy cp = {sub_layers(&s), sub_offset(&s), sub_layers(&d), sub_offset(&d), sub_extent(&s)};
     vkCmdCopyImage(ex->cb, si->image, VK_IMAGE_LAYOUT_GENERAL, di->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
     ex->recorded++;
@@ -717,8 +716,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
         return;
     }
     VkImageSubresourceLayers sl = sub_layers(&s), dl = sub_layers(&d);
-    vk_exec_pass_end(ex);
-    vk_exec_barrier(ex);
+    vk_exec_transfer_barrier(ex);
     if (s.img->samples > 1 && d.img->samples == 1) {
         VkImageResolve rv = {sl, sub_offset(&s), dl, sub_offset(&d), sub_extent(&s)};
         vkCmdResolveImage(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, d.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rv);
@@ -754,6 +752,7 @@ static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
         }
         uint64_t n = left < s.avail ? left : s.avail;
         if (n > d.avail) n = d.avail;
+        s.need = d.need = n;
         VK_MEM_PICK(s);
         VK_MEM_PICK(d);
         if (s.buffer == d.buffer && s.offset < d.offset + n && d.offset < s.offset + n) {
@@ -761,7 +760,7 @@ static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
                       (unsigned long long)p->src, (unsigned long long)p->dst);
             break;
         }
-        if (!started) vk_exec_pass_end(ex), vk_exec_barrier(ex), started = 1;
+        if (!started) vk_exec_transfer_barrier(ex), started = 1;
         VkBufferCopy bc = {s.offset, d.offset, n};
         vkCmdCopyBuffer(ex->cb, s.buffer, d.buffer, 1, &bc);
         vk_mem_gpu_wrote(&d, n);
@@ -795,6 +794,7 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
         uint64_t n = left < d.avail ? left : d.avail & ~3ull;
         if (!n) break;
         if (!started) vk_exec_pass_end(ex), vk_exec_barrier(ex), started = 1;
+        d.need = n;
         VK_MEM_PICK(d);
         vkCmdFillBuffer(ex->cb, d.buffer, d.offset, n, p->value);
         vk_mem_gpu_wrote(&d, n);

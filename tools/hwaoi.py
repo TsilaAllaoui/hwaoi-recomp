@@ -15,6 +15,8 @@ import struct
 import subprocess
 import sys
 
+from hwrecomp.nup import NupFile
+
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "config/games/hwaoi-update-196608.json"
 DEFAULT_EXEFS = ROOT / "work/game/exefs"
@@ -30,12 +32,14 @@ def need(condition, message):
 
 
 def sha256(path):
+    if isinstance(path, NupFile):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def program_id(path):
-    data = Path(path).read_bytes()
+    data = (path if isinstance(path, NupFile) else Path(path)).read_bytes()
     need(len(data) >= 0x80 and data[:4] == b"META", "invalid main.npdm header")
     offset, size = struct.unpack_from("<II", data, 0x70)
     need(size >= 0x18 and offset <= len(data) and size <= len(data) - offset, "NPDM ACI0 outside file")
@@ -43,27 +47,40 @@ def program_id(path):
     return f"{struct.unpack_from('<Q', data, offset + 0x10)[0]:016X}"
 
 
+def exefs_file(exefs, name):
+    return exefs[name] if isinstance(exefs, dict) else Path(exefs) / name
+
+
+def nup_exefs(nup, update=None):
+    from hwaoi_romfs import nup_exefs as select_exefs
+    profile = json.loads(PROFILE.read_text(encoding="utf-8"))
+    return select_exefs(nup, update, {**profile, "exefs_sha256": {**profile["modules"], "main.npdm": profile["npdm_sha256"]}})
+
+
 def verify(exefs, profile_path=PROFILE):
     from hwrecomp.nso import Nso
-    exefs = Path(exefs).resolve(strict=True)
+    if not isinstance(exefs, dict):
+        exefs = Path(exefs).resolve(strict=True)
     profile = json.loads(Path(profile_path).read_text(encoding="utf-8"))
     need(profile["title_id"] == "04003F40232DE000", "not the HWAoI title profile")
-    need(program_id(exefs / "main.npdm") == profile["title_id"], "main.npdm title ID mismatch")
-    need(sha256(exefs / "main.npdm") == profile["npdm_sha256"], "main.npdm SHA-256 mismatch")
+    npdm = exefs_file(exefs, "main.npdm")
+    need(program_id(npdm) == profile["title_id"], "main.npdm title ID mismatch")
+    need(sha256(npdm) == profile["npdm_sha256"], "main.npdm SHA-256 mismatch")
     module_details, hashes = [], {}
     for name, expected in profile["modules"].items():
         need(name in (*MODULES, "rtld"), f"unexpected module name: {name}")
-        actual = sha256(exefs / name)
+        member = exefs_file(exefs, name)
+        actual = sha256(member)
         need(actual == expected, f"{name}: SHA-256 mismatch; refusing a different game/build")
-        module = Nso(exefs / name)  # independent segment hash and bounds validation
+        module = Nso(member)  # independent segment hash and bounds validation
         hashes[name] = actual
         module_details.append({"name": name, "sha256": actual, "build_id": module.build_id,
                                "image_size": module.image_end})
     need(set(hashes) == {*MODULES, "rtld"}, "profile must contain all four observed modules")
-    hashes["main.npdm"] = sha256(exefs / "main.npdm")
+    hashes["main.npdm"] = profile["npdm_sha256"]
     return {"title_id": profile["title_id"], "ncm_version": profile["ncm_version"],
             "romfs_inventory": profile["romfs_inventory"],
-            "display_version": profile.get("display_version"), "exefs": str(exefs),
+            "display_version": profile.get("display_version"), "exefs": str(npdm.path if isinstance(npdm, NupFile) else exefs),
             "exefs_sha256": hashes, "modules": module_details,
             "generated_modules": list(MODULES),
             "rtld_policy": "retained and hashed; DKB host linker replaces rtld execution (unverified for HWAoI)",
@@ -74,7 +91,7 @@ def native_1080_profile(exefs):
     """Accept only the independently identified instructions in the exact main."""
     from hwrecomp.nso import Nso
     patch = ROOT / "recomp/patches-hwaoi196608-native1080.txt"
-    module = Nso(Path(exefs) / "main")
+    module = Nso(exefs_file(exefs, "main"))
     expected = json.loads(PROFILE.read_text(encoding="utf-8"))["modules"]["main"]
     need(module.sha256 == expected, "native 1080p profile: main SHA-256 mismatch")
     sites = 0
@@ -96,7 +113,7 @@ def display_profile(exefs):
     """Configurable native sizes; never select this table for another module."""
     from hwrecomp.nso import Nso
     patch = ROOT / "recomp/patches-hwaoi196608-display.txt"
-    module = Nso(Path(exefs) / "main")
+    module = Nso(exefs_file(exefs, "main"))
     expected = json.loads(PROFILE.read_text(encoding="utf-8"))["modules"]["main"]
     need(module.sha256 == expected, "display profile: main SHA-256 mismatch")
     sites = set()
@@ -111,14 +128,14 @@ def display_profile(exefs):
         need(struct.unpack("<I", module.code(address, 4))[0] == original,
              f"display profile: instruction mismatch at main+{address:#x}")
         sites.add(address)
-    need(len(sites) == 40, "display profile must contain the 40 verified sites")
+    need(len(sites) == 58, "display profile must contain the 58 verified sites")
     return patch
 
 
 def rate_profile(exefs):
     from hwrecomp.nso import Nso
     patch = ROOT / "recomp/patches-hwaoi196608-rate.txt"
-    module = Nso(Path(exefs) / "main")
+    module = Nso(exefs_file(exefs, "main"))
     expected = json.loads(PROFILE.read_text(encoding="utf-8"))["modules"]["main"]
     need(module.sha256 == expected, "rate profile: main SHA-256 mismatch")
     entries = [line.split("#", 1)[0].split() for line in patch.read_text(encoding="utf-8").splitlines()]
@@ -229,7 +246,7 @@ def audit(exefs, identity):
     available = set()
     for path in (ROOT / "runtime").glob("*.c"):
         available.update(re.findall(r'HOST_OVERRIDE\(\s*"([^"\n]+)"', path.read_text(encoding="utf-8")))
-    modules = {name: Nso(str(exefs / name)) for name in (*MODULES, "rtld")}
+    modules = {name: Nso(exefs_file(exefs, name)) for name in (*MODULES, "rtld")}
     exports = {}
     for name in MODULES:
         for symbol, info, section, value, size in modules[name].exports():
@@ -276,7 +293,7 @@ def launch_interactive(args, identity):
     # environment value would lock those rows.
     options = {"HWAOI_GPU": "vulkan",
                "HWAOI_INPUT": args.input_mode, "HWAOI_RUMBLE": "0", "HWAOI_PROGRESS": "1",
-               "HWAOI_EXEFS": str(args.exefs.resolve()),
+               "HWAOI_EXEFS": (getattr(args, "input_nup", None) or args.exefs).resolve().as_posix(),
                "HWAOI_PROFILE_DIR": str(local_output(args.profile_dir, "saves")),
                "HWAOI_GSV_LOCAL_FRAME_POLICY": "1", "HWAOI_NATIVE_INFLATE": "1",
                "HWAOI_ZLIB_DLL": str(zlib), "HWAOI_POOL_BACKPRESSURE": "1", "HWAOI_POOL_DIAG": "0",
@@ -385,7 +402,10 @@ def main(argv=None):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--exefs", type=Path, default=DEFAULT_EXEFS)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--exefs", type=Path, default=DEFAULT_EXEFS)
+    inputs.add_argument("--nup", dest="input_nup", type=Path, help="read the verified game directly from a NUP")
+    parser.add_argument("--update-nup", dest="input_update_nup", type=Path, help="separate update NUP, when needed")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("verify", help="Check title ID, exact module hashes and NSO segment hashes")
     inspect = sub.add_parser("audit", help="Inspect imports/relocations and proposed DKB module layout")
@@ -393,7 +413,8 @@ def build_parser():
     romfs = sub.add_parser("prepare-romfs", help="Prepare verified compressed cache; raw resources stay in the NUP")
     romfs.add_argument("--nup", type=Path, required=True)
     romfs.add_argument("--update-nup", type=Path, help="separate update NUP for a base-only game NUP (optional)")
-    romfs.add_argument("--out", type=Path, default=ROOT / "work/game/romfs")
+    romfs.add_argument("--direct", action="store_true", help="index the original NUPs for direct runtime reads")
+    romfs.add_argument("--out", type=Path, help="default: work/game/romfs-direct in direct mode, otherwise work/game/romfs")
     gen = sub.add_parser("generate", help="Run the generator with verified HWAoI inputs and optional fork profiles")
     gen.add_argument("--out", type=Path, default=DEFAULT_GENERATED)
     gen.add_argument("--limit", type=int, default=256, help="Functions per module; 0 explicitly requests all")
@@ -409,13 +430,14 @@ def build_parser():
     build = sub.add_parser("build", help="Link a complete generation with explicit runtime dependencies (experimental)")
     build.add_argument("--generated", type=Path, default=ROOT / "work/generated/hwaoi196608-full")
     build.add_argument("--out", type=Path, default=ROOT / "work/build/hwaoi196608")
-    build.add_argument("--romfs", type=Path, required=True, help="Prepared romfs.bin/index.json directory; not the NUP")
+    build.add_argument("--romfs", type=Path, help="Prepared RomFS index directory, generated automatically with --nup")
     build.add_argument("--deps", type=Path, required=True, help="Existing include/lib/bin runtime dependency tree")
     build.add_argument("--toolchain", type=Path, default=Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw"))
     build.add_argument("--ninja", type=Path, default=Path("F:/Ninja/ninja.exe"))
     build.add_argument("--jobs", type=int, default=0, help="0 selects workers from available RAM/commit; 1..8 sets a ceiling")
     build.add_argument("--toolchain-stamp", type=Path, help="compiler/dependency identity for incremental builds")
     build.add_argument("--icon", type=Path, help="the game's .ico (tools/hwaoi_icon.py) to embed in the executable")
+    build.add_argument("--pgo", metavar="gen|FILE", help="instrument the lifted game or optimize it with merged LLVM profile data")
     launch = sub.add_parser("launch", help="Open the experimental game with live input and local logs")
     launch.add_argument("--exe", type=Path, default=ROOT / "work/build/hwaoi196608" / GAME_EXE)
     launch.add_argument("--zlib", type=Path, default=Path("F:/GCC/ucrt64/bin/zlib1.dll"))
@@ -436,16 +458,22 @@ def build_parser():
 
 def dispatch(args):
     try:
-        identity = verify(args.exefs)
+        nup, update = args.input_nup, args.input_update_nup
+        need(nup or not update, "--update-nup requires --nup")
+        if args.action == "prepare-romfs" and args.direct:
+            nup, update = args.nup, args.update_nup
+        exefs = nup_exefs(nup, update) if nup else args.exefs
+        identity = verify(exefs)
         if args.action == "verify":
             report = identity
         elif args.action == "launch":
             report = launch_interactive(args, identity)
         elif args.action == "prepare-romfs":
             from hwaoi_romfs import prepare
-            report = prepare(args.nup, local_output(args.out, "game"), identity, update_path=args.update_nup)
+            out = args.out or ROOT / "work/game" / ("romfs-direct" if args.direct else "romfs")
+            report = prepare(args.nup, local_output(out, "game"), identity, update_path=args.update_nup, direct=args.direct)
         elif args.action == "audit":
-            report = audit(args.exefs, identity)
+            report = audit(exefs, identity)
             destination = local_output(args.report, "reports")
             save_json(destination, report)
             report = {"report": str(destination), "proposed_layout": report["proposed_layout"],
@@ -456,9 +484,9 @@ def dispatch(args):
             need(0 <= args.limit <= 1000000 and 0 <= args.jobs <= 8, "invalid limit/jobs")
             out = local_output(args.out, "generated")
             need(not (args.native_1080 and (args.display_settings or args.rate_unlock)), "select one code profile")
-            patch = display_profile(args.exefs) if args.display_settings else native_1080_profile(args.exefs) if args.native_1080 else None
+            patch = display_profile(exefs) if args.display_settings else native_1080_profile(exefs) if args.native_1080 else None
             profile_name = "hwaoi196608-display" if args.display_settings else "hwaoi196608-native1080"
-            combined = display_rate_bytes(args.exefs) if args.rate_unlock else None
+            combined = display_rate_bytes(exefs) if args.rate_unlock else None
             if combined is not None:
                 profile_name = "hwaoi196608-display-rate"
                 patch = out / "hwaoi-display-rate.txt"
@@ -468,7 +496,10 @@ def dispatch(args):
             save_json(out / "hwaoi-generation.json", {"status": "generating", "input_sha256": sha256(out / "hwaoi-input.json")})
             if combined is not None:
                 patch.write_bytes(combined)
-            command = [sys.executable, ROOT / "recomp/gen.py", "--exefs", args.exefs.resolve(), "--out", out,
+            inputs = ["--nup", nup.resolve()] if nup else ["--exefs", args.exefs.resolve()]
+            if update:
+                inputs += ["--update-nup", update.resolve()]
+            command = [sys.executable, ROOT / "recomp/gen.py", *inputs, "--out", out,
                        "--modules", ",".join(MODULES), "--jobs", args.jobs, "--limit", args.limit]
             if patch:
                 command += ["--patches", patch]
@@ -488,11 +519,11 @@ def dispatch(args):
                             "hwaoi196608-display-rate": None}
                 need(selected_profile.get("name") in profiles, "unknown generated code profile")
                 if selected_profile["name"] == "hwaoi196608-display-rate":
-                    combined = display_rate_bytes(args.exefs)
+                    combined = display_rate_bytes(exefs)
                     patch = generated / "hwaoi-display-rate.txt"
                     need(patch.is_file() and patch.read_bytes() == combined, "native rate profile changed; regenerate first")
                 else:
-                    patch = profiles[selected_profile["name"]](args.exefs)
+                    patch = profiles[selected_profile["name"]](exefs)
                 need(selected_profile.get("sha256") == sha256(patch),
                      "native 1080p profile changed since generation; regenerate before building")
             if args.action == "compile-smoke":
@@ -501,18 +532,24 @@ def dispatch(args):
                 complete = generation_summary(generated, 0)
                 need(complete["all_discovered_functions_emitted"], "partial generation cannot be linked as a full game")
                 need(all(m["unsupported"] == 0 for m in complete["modules"]), "unsupported instructions remain")
-                need((args.romfs / "index.json").is_file(), "prepared HWAoI RomFS index is required")
-                storage = json.loads((args.romfs / "index.json").read_text(encoding="utf-8"))
+                romfs = args.romfs
+                if nup:
+                    from hwaoi_romfs import prepare
+                    romfs = local_output(romfs or ROOT / "work/game/romfs-direct", "game")
+                    prepare(nup, romfs, identity, update_path=update, direct=True)
+                need(romfs and (romfs / "index.json").is_file(), "prepared HWAoI RomFS index is required (--romfs)")
+                storage = json.loads((romfs / "index.json").read_text(encoding="utf-8"))
                 need(storage.get("status") == "pass", "RomFS preparation is incomplete")
                 need(storage.get("exefs_sha256") == identity["exefs_sha256"], "RomFS belongs to another ExeFS build")
-                need((args.romfs / ("cache.bin" if storage.get("storage") == "nup-cache-v1" else "romfs.bin")).is_file(),
-                     "prepared HWAoI RomFS storage is missing")
+                if storage.get("storage") != "nup-direct-v1":
+                    need((romfs / ("cache.bin" if storage.get("storage") == "nup-cache-v1" else "romfs.bin")).is_file(),
+                         "prepared HWAoI RomFS storage is missing")
                 need(args.deps.is_dir() and args.ninja.is_file(), "runtime dependency tree or Ninja missing")
                 need(0 <= args.jobs <= 8, "build jobs must be 0 (automatic) or in 1..8")
                 out = local_output(args.out, "build")
                 command = [sys.executable, ROOT / "tools/build_game.py", "--version", BUILD_NAME,
                      "--gen", generated, "--out", out, "--expected", generated / "expected.json",
-                     "--exefs", args.exefs.resolve(), "--romfs", args.romfs.resolve(),
+                     "--exefs", (nup or args.exefs).resolve(), "--romfs", romfs.resolve(),
                      "--profile", ROOT / "work/saves/hwaoi196608", "--toolchain", args.toolchain,
                      "--ninja", args.ninja, "--deps", args.deps, "--jobs", args.jobs, "--full-build"]
                 if args.toolchain_stamp:
@@ -521,9 +558,13 @@ def dispatch(args):
                 if args.icon:
                     need(args.icon.is_file(), "game icon is missing")
                     command += ["--icon", args.icon.resolve()]
+                if args.pgo:
+                    command += ["--pgo", args.pgo]
                 run(command)
                 report = {"stage": "linked experimental runtime", "output": str(out),
-                          "game_boot_enabled": False, "experimental_interactive_command": "python tools/hwaoi.py launch",
+                          "game_boot_enabled": False,
+                          "experimental_interactive_command": ("hwaoi.exe" if nup else
+                                                               "python tools/hwaoi.py launch"),
                           "playable": False, "sha256": sha256(out / GAME_EXE),
                           "exefs_sha256": identity["exefs_sha256"], "code_patch_profile": selected_profile}
                 save_json(out / "hwaoi-build.json", report)

@@ -75,6 +75,11 @@ const VkTexImage *vk_texture_by_id_locked(const dpool_ref *pool,int id,view_t *v
     if (pool->addr==table_b.addr) return &images[1];
     return NULL;
 }
+int vk_texture_slot_buffer_locked(const dpool_ref *pool,int id,uint64_t *addr,int *format,uint32_t *elements) {
+    (void)pool; (void)id; (void)addr; (void)format; (void)elements;
+    if (!locked) abort();
+    return 0;
+}
 static VkSampler sample_token(const dpool_ref *pool) {
     if (pool->count<=257) return VK_NULL_HANDLE;
     if (pool->addr==sampler_a.addr) return (VkSampler)(uintptr_t)(remapped?505:303);

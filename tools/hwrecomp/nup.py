@@ -40,6 +40,18 @@ class Member:
 
 
 @dataclass(frozen=True)
+class NupFile:
+    path: Path
+    member: Member
+
+    def read_bytes(self) -> bytes:
+        with Nup(self.path) as archive:
+            require(self.member.index < len(archive.files) and archive.files[self.member.index] == self.member,
+                    f"NUP member changed: {self.member.name}")
+            return archive.read_member(self.member)
+
+
+@dataclass(frozen=True)
 class Package:
     index: int
     title_id: int
@@ -98,6 +110,7 @@ class Nup:
         require(header_size == 0x80 and header_version == 1,
                 "only NUP header version 1 / size 0x80 is supported")
         toc_off, toc_size = struct.unpack_from("<QQ", header, 8)
+        self.toc_size = toc_size
         self.blob_offset, declared_size, package_count, flags = struct.unpack_from("<QQII", header, 0x38)
         require(declared_size == self.file_size, "NUP file size mismatch")
         require(toc_off == header_size and 0x30 <= toc_size <= self.MAX_TOC, "invalid TOC offset/size")

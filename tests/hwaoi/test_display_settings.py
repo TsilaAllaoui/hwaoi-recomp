@@ -79,7 +79,8 @@ class DisplaySettingsTests(unittest.TestCase):
         table = self.table()
         rows = table.for_module("main", 0x7000000000)
         canvas = {off: row for off, row in table.sites["main"].items() if table.sets[row[0]][0] == "hwaoi_ui_canvas"}
-        self.assertEqual(set(canvas), {0x576ff8, 0xadd844, 0xadd874, 0xaf42e4, 0xaf42e8, 0xaf42ec, 0xaf42f0})
+        self.assertEqual(set(canvas), {0x576ff8, 0xadd844, 0xadd874, 0xaf42e4, 0xaf42e8, 0xaf42ec, 0xaf42f0,
+                                       0xaf3b74, 0xaf3b78, *range(0xaf43d8, 0xaf4418, 4)})
         def adrp_target(pc, word):
             self.assertEqual(word & 0x9f000000, 0x90000000)
             imm = ((word >> 5) & 0x7ffff) << 2 | (word >> 29) & 3
@@ -127,6 +128,62 @@ class DisplaySettingsTests(unittest.TestCase):
         for off, original in ((0xaf42e8, 0xa9412c4a), (0xaf42ec, 0xa9012c2a), (0xaf42f0, 0xa9002428)):
             self.assertEqual(table.sites["main"][off][2], original)
             self.assertEqual(rows[0x7000000000 + off][1], [0xd503201f])
+
+    def adrp_page(self, table, off, word, reg):
+        self.assertEqual(word & 0x9f00001f, 0x90000000 | reg)
+        imm = ((word >> 5) & 0x7ffff) << 2 | (word >> 29) & 3
+        imm -= (imm >> 20 & 1) << 21
+        self.assertEqual(((0x7000000000 + off) & ~0xfff) + (imm << 12), table.page)
+
+    def test_ui_canvas_rect_corners_scale_by_page_factor(self):
+        # main+af43d0 expands a rect {x0,y0,x1,y1} at [x2] into corners (x0,y0) (x1,y0) (x0,y1) (x1,y1) at [x1]
+        # (16 single loads/stores). Run the replacement on decoded fields, not on the words the patch was written from.
+        table = self.table()
+        rows = table.for_module("main", 0x7000000000)
+        originals = [0xbd400040, 0xbd000020, 0xbd400440, 0xbd000420, 0xbd400840, 0xbd000820, 0xbd400440, 0xbd000c20,
+                     0xbd400040, 0xbd001020, 0xbd400c40, 0xbd001420, 0xbd400840, 0xbd001820, 0xbd400c40, 0xbd001c20]
+        for i, original in enumerate(originals):
+            self.assertEqual(table.sites["main"][0xaf43d8 + 4 * i][2], original)
+            if i >= 2:
+                self.assertEqual(rows[0x7000000000 + 0xaf43d8 + 4 * i][1], [0xd503201f])
+        ldrq, adrp, ldr, mul = rows[0x7000000000 + 0xaf43d8][1]
+        orr, *rest = rows[0x7000000000 + 0xaf43dc][1]
+        self.assertEqual(ldrq & 0xffc00000, 0x3dc00000)                      # LDR q, [x2, #0]
+        self.assertEqual(((ldrq >> 10) & 0xfff, (ldrq >> 5) & 31, ldrq & 31), (0, 2, 0))
+        self.adrp_page(table, 0xaf43d8, adrp, 9)
+        self.assertEqual((ldr & 0xffc00000, (ldr >> 5) & 31, ldr & 31, ((ldr >> 10) & 0xfff) * 4), (0xbd400000, 9, 2, 0xb8))
+        self.assertEqual(mul & 0xffe0fc00, 0x4f809000)                       # FMUL v0.4s, v0.4s, v2.s[0]
+        self.assertEqual((mul & 31, (mul >> 5) & 31, (mul >> 16) & 15, (mul >> 11) & 1, (mul >> 21) & 1), (0, 0, 2, 0, 0))
+        self.assertEqual(orr & 0xffe0fc00, 0x4ea01c00)                       # ORR v.16b (mov)
+        self.assertEqual(((orr >> 16) & 31, (orr >> 5) & 31), (0, 0))
+        scale, rect = 2560 / 1920, [10.0, 20.0, 30.0, 40.0]
+        v = {0: [r * scale for r in rect]}
+        v[orr & 31] = list(v[0])
+        *inserts, stp = rest
+        for ins in inserts:                                                   # INS v.s[i], v.s[j]
+            self.assertEqual(ins & 0xffe08400, 0x6e000400)
+            imm5, imm4 = (ins >> 16) & 31, (ins >> 11) & 15
+            self.assertEqual((imm5 & 7, imm4 & 3), (4, 0))
+            v[ins & 31][imm5 >> 3] = v[(ins >> 5) & 31][imm4 >> 2]
+        self.assertEqual(stp & 0xffc00000, 0xad000000)                       # STP q, q, [x1, #0]
+        self.assertEqual(((stp >> 5) & 31, (stp >> 15) & 0x7f), (1, 0))
+        x0, y0, x1, y1 = (r * scale for r in rect)
+        self.assertEqual(v[stp & 31] + v[(stp >> 10) & 31], [x0, y0, x1, y0, x0, y1, x1, y1])
+
+    def test_ui_canvas_type1_points_scale_by_page_factor(self):
+        # main+af3b24 keeps its points s0..s3 in s12..s9; its target branch (af3b74) now scales them by page +0xb8
+        # through s13 (saved by its prologue) and still ends each site with the displaced load.
+        table = self.table()
+        rows = table.for_module("main", 0x7000000000)
+        first, second = rows[0x7000000000 + 0xaf3b74][1], rows[0x7000000000 + 0xaf3b78][1]
+        self.assertEqual((table.sites["main"][0xaf3b74][2], first[-1]), (0xf94202a8, 0xf94202a8))
+        self.assertEqual((table.sites["main"][0xaf3b78][2], second[-1]), (0xf94206a9, 0xf94206a9))
+        adrp, ldr, *muls = first[:-1] + second[:-1]
+        self.adrp_page(table, 0xaf3b74, adrp, 9)
+        self.assertEqual((ldr & 0xffc00000, (ldr >> 5) & 31, ldr & 31, ((ldr >> 10) & 0xfff) * 4), (0xbd400000, 9, 13, 0xb8))
+        for word, reg in zip(muls, (12, 11, 10, 9)):                         # FMUL s, s, s13
+            self.assertEqual(word & 0xffe0fc00, 0x1e200800)
+            self.assertEqual((word & 31, (word >> 5) & 31, (word >> 16) & 31), (reg, reg, 13))
 
     def test_native_presets_and_invalid_forms(self):
         cc = Path(os.environ.get("HWAOI_TOOLS", "F:") + "/llvm-mingw/bin/clang.exe")

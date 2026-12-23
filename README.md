@@ -96,6 +96,31 @@ Source builds remain available. The inherited upstream installers and release sc
 
 Only the exact build recorded in [the HWAoI game profile](config/games/hwaoi-update-196608.json) is accepted. The tools check the title and module hashes before selecting game-specific patches, and leave the original game package unchanged.
 
+On Windows, run `build.bat "D:\Games\HWAoI.nup"` from the source checkout. For a base-only dump, pass the matching update as a second quoted path. Run `play.bat` to open the game.
+
+`play.bat --combat` starts a session at 1080p with Balanced temporal upscaling, SMAA off and bilinear scaling to the window. It uses DLSS when `nvngx_dlss.dll` is beside `hwaoi.exe` and FSR otherwise. The preset leaves your INI intact. To compare upscalers at the same resolution and quality, set `HWAOI_TEMPORAL` to `dlss` or `fsr` for the run. Set `HWAOI_TRACE=perf` to capture frame timing, replay waits and slow NUP reads. Compare the same fight after the shader cache is warm.
+
+Run `play.bat --fps-profile` or append `--fps-profile` to the executable to investigate FPS drops at your regular settings. Play a stage or two and close normally for the session summary. Share the new `logs/fps-profile-*.log` next to the executable. It records two-second windows, the slowest frames, CPU and GPU timings, presentation waits, shader and texture activity, and RomFS stalls. The report is written by a background worker during play, so it also contains the windows leading up to a crash. Run this flag by itself for the lightweight capture.
+
+Close the game and run `warmup.bat` to translate and prebuild the shader and pipeline variants recorded in previous sessions. A new build needs a play session to collect those records. Run `warmup.bat --assets` to also verify the original NUP assets and save their verification record for later launches. This can take several minutes the first time and uses no extracted asset cache.
+
+For profile-guided optimization, set `HWAOI_PGO=gen` and build. Play a representative fight and exit normally to record profiles in `work/build/hwaoi196608/pgo/raw`. Merge the `.profraw` files with the build toolchain's `llvm-profdata merge -output <file.profdata> <raw files>`. Set `HWAOI_PGO` to the merged file and rebuild. Keep the merged file under `work/`. Clearing `HWAOI_PGO` returns to the regular build.
+
+For experimental DLSS on Windows, place NVIDIA's `nvngx_dlss.dll` beside `work\build\hwaoi196608\hwaoi.exe` and select **NVIDIA DLSS** in the F1 display menu, then restart. It uses the game's reconstructed camera motion and the quality selector shared with FSR. The original scaler runs if DLSS is unavailable. [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)
+
+This batch build reads the executable modules and game resources from the original NUPs. It writes indexes and native build output under `work/`. Compressed resources decode in memory when opened. Keep both NUPs accessible at their original paths. The batch workflow covers the base game and update. DLC installation is available through the compiler frontend.
+
+The batch file uses Python 3.11+, llvm-mingw, the runtime dependency tree, Ninja, the .NET SDK, and `zlib1.dll`. It picks up a local `.venv` automatically. To set it up with Python 3.13, run these commands:
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r tools\requirements-hwaoi.txt
+```
+
+The batch file checks `HWAOI_TOOLS` (`F:\` by default) for native tools. To use installations elsewhere, set `HWAOI_PYTHON`, `HWAOI_TOOLCHAIN`, `HWAOI_DEPS`, `HWAOI_NINJA`, `HWAOI_DOTNET`, or `HWAOI_ZLIB`. Set `HWAOI_NUP` in `work/build-tools.cmd` to use a default dump when you run `build.bat` without arguments.
+
+If the Windows x64 [libdeflate release](https://github.com/ebiggers/libdeflate/releases) is unpacked in `%HWAOI_TOOLS%\libdeflate`, the batch file installs its decoder for the game's resource packets. The runtime uses zlib when libdeflate is unavailable.
+
 Start with the fork's entry point:
 
 ```text
@@ -113,7 +138,7 @@ python tools/hwaoi.py generate --rate-unlock --out work/generated/hwaoi196608-fu
 
 After building that generation, `HWAOI_RATE_UNLOCK=1` enables the candidate. It remains off by default while gameplay timing is being tested. The frame-rate target can then be selected in the host settings. Older generations without the matching step profile must be regenerated. `HWAOI_RATE_DIAG=1` optionally logs scheduler-step totals against wall time without altering the clock.
 
-Press **Esc** for host settings, **F10** to cycle the performance overlay, and **F11** for fullscreen. Resolution changes require a restart. Actual FPS depends on the scene, hardware and selected resolution.
+Press **Esc** for host settings, **F10** to cycle the performance overlay, and **F11** for fullscreen. Resolution changes require a restart. On Windows, **F7** opens a file picker that places an amiibo dump (a raw 540-byte NTAG215 `.bin`) on a virtual NFC reader; the game reads it at its next scan, and the amiibo counts as lifted off once the game stops scanning. Actual FPS depends on the scene, hardware and selected resolution.
 
 For Windows source-build testing, `HWAOI_LAZY_HEAP=1` enables the demand-commit heap experiment. It changes when host backing is allocated, while keeping the game's logical heap size unchanged; additional pages are committed when needed. It is not yet a validated 16 GiB system preset.
 

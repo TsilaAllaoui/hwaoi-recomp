@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fs.h"
 #include "host.h"
 #include "layout.h"
 #include "platform/platform.h"
@@ -82,7 +83,8 @@ uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len) {
     if (!want) rt_fatal("loader: no expected SHA-256 for %s in modules.c", file);
     char path[1024];
     snprintf(path, sizeof path, "%s/%s", dir, file);
-    uint8_t *p = read_file(path, len);
+    uint8_t *p = romfs_read_exefs(dir, file, len);
+    if (!p) p = read_file(path, len);
     if (!p) rt_fatal("loader: cannot read %s (extract the game first: tools/extract.py)", path);
     uint8_t d[32];
     char hex[65];

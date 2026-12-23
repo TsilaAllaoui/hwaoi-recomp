@@ -21,6 +21,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "fps_profile.h"
 #include "nvn_api.h"
 #include "nvn_tex.h"
 #include "platform/platform.h"
@@ -696,6 +697,26 @@ static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags
 
 void vk_exec_barrier(VkExec *ex) { barrier_to(ex, NULL, NULL, 0); }
 
+void vk_exec_transfer_barrier(VkExec *ex) {
+    vk_exec_pass_end(ex);
+    static int narrow = -1;
+    if (narrow < 0) narrow = cfg_bool("TOTK_NARROW_TRANSFER");
+    if (!narrow || ex->nfbl) {   // feedback images need a layout transition with its own dependency
+        vk_exec_barrier(ex);
+        return;
+    }
+    if (ex->barrier_at == ex->recorded) return;
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(ex->cb, &di);
+    // A following shader or host dependency must widen the destination scope again.
+    ex->recorded++;
+    if (readback_diagnostics_on()) __atomic_fetch_add(&barriers_recorded, 1, __ATOMIC_RELAXED);
+}
+
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     resolve_rt(ex);
@@ -930,7 +951,7 @@ static void set_rt(VkExec *ex, const p_set_rt *r) {
 // A part also spans at least TOTK_SPLIT_US (1000) of replay time: a split costs about 40 us of the render thread
 // (vkQueueSubmit2, a command buffer, the mirror prologue), and a fight frame of 2,000 draws made 15 parts on the 7900X;
 // a millisecond of recording is a fraction of a millisecond of GPU work, so the GPU still starts early.
-static int split_n = -1, split_draws, part_start;
+static int split_n = -1, split_draws, part_start, part_count;
 static uint64_t split_ns, part_t0;
 static uint64_t n_parts, n_subs;
 
@@ -944,7 +965,9 @@ static void maybe_split(VkExec *ex) {
                us > 0 ? us : 0, split_n ? "" : " (off)");
     }
     if (!split_n || ex->in_pass || split_draws < split_n) return;
-    if (split_ns && kern_now_ns() - part_t0 < split_ns) return;   // split_draws stays: the next draw asks again
+    // Keep the first part prompt. Long replays amortize queue submits after the GPU has work.
+    uint64_t min_ns = split_ns * (RT_TARGET_HWAOI && part_count >= 2 ? 2 : 1);
+    if (min_ns && kern_now_ns() - part_t0 < min_ns) return;
     split_draws = 0;
     if (ex->recorded == part_start) return;
     ex->cb = vk_sync_split();
@@ -953,6 +976,7 @@ static void maybe_split(VkExec *ex) {
     ex->dirty = VK_EXEC_DIRTY_ALL;
     vk_exec_draw_new_cb();
     n_parts++;
+    part_count++;
     if (readback_diagnostics_on()) __atomic_fetch_add(&automatic_parts, 1, __ATOMIC_RELAXED);
 }
 
@@ -1130,10 +1154,12 @@ static int record_impl(VkCommandBuffer cb, const uint64_t *handles, int n, uint6
     ex->barrier_at = -1;
     ex->nfbl = 0;   // the previous command buffer ended with a full barrier: every image is in GENERAL
     vk_exec_frame.submits++;
-    split_draws = part_start = 0;
+    split_draws = part_start = part_count = 0;
     part_t0 = kern_now_ns();
     x_here = 1;
     int memory = n || work;
+    uint64_t draws = fps_profile_on ? vk_exec_frame.draws_seen : 0;
+    uint64_t dispatches = fps_profile_on ? vk_exec_frame.dispatches : 0;
     if (memory) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
     if (work) work(ex, context);
     else {
@@ -1155,6 +1181,8 @@ static int record_impl(VkCommandBuffer cb, const uint64_t *handles, int n, uint6
         ex->nviews = 0;
     }
     ex->cb = VK_NULL_HANDLE;
+    if (fps_profile_on && memory && vk_exec_frame.draws_seen >= draws && vk_exec_frame.dispatches >= dispatches)
+        fps_profile_add(FPS_OPS, vk_exec_frame.draws_seen - draws, vk_exec_frame.dispatches - dispatches);
     if (memory) n_subs++;
     if ((rt_trace & RT_TRACE_PERF) && n_subs >= 240) {
         rt_log("perf: replay command buffer parts per submission %.2f", (double)(n_subs + n_parts) / (double)n_subs);

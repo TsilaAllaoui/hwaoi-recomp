@@ -224,17 +224,19 @@ void res_init(void) {
             // game's FSR 1 EASU (vk_temporal.c). An explicit SCENE_RES wins. The pool plan stays the output's
             // (res_heap_extra_bytes), which a smaller scene never exceeds.
             const char *quality = cfg_value("TOTK_FSR_QUALITY");
-            if (!cfg_get("TOTK_SCENE_RES") && !strcmp(cfg_value("TOTK_TEMPORAL"), "fsr") && strcmp(quality, "native")) {
+            const char *temporal = cfg_value("TOTK_TEMPORAL");
+            int dlss = !strcmp(temporal, "dlss");
+            if (!cfg_get("TOTK_SCENE_RES") && (dlss || !strcmp(temporal, "fsr")) && strcmp(quality, "native")) {
                 if (!hwaoi_display_fsr_scene(size, quality, scene))
                     rt_fatal("resolution: FSR_QUALITY=%s unsupported; choose native, quality, balanced or performance", quality);
-                if (!vk_ffx_lib_present()) vk_ffx_fetch_blocking();   // Windows: AMD's DLLs from the SDK repository
-                if (!vk_ffx_lib_present()) {
+                if (!dlss && !vk_ffx_lib_present()) vk_ffx_fetch_blocking();   // Windows: AMD's DLLs from the SDK repository
+                if (!dlss && !vk_ffx_lib_present()) {
                     scene[0] = size[0], scene[1] = size[1];
                     rt_log("resolution: FSR_QUALITY=%s needs the FSR library next to the executable "
                            "(Linux: tools/build_fsr4_vk.sh; Windows: downloaded automatically); the scene stays at the output size", quality);
                 } else {
-                    rt_log("resolution: FSR_QUALITY=%s: scene %ux%u for FSR to scale to %ux%u", quality, scene[0], scene[1],
-                           size[0], size[1]);
+                    rt_log("resolution: temporal quality %s: scene %ux%u for %s to scale to %ux%u", quality, scene[0],
+                           scene[1], dlss ? "DLSS" : "FSR", size[0], size[1]);
                 }
             }
             const char *scale = cfg_value("TOTK_RENDER_SCALE");

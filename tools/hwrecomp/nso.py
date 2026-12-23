@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import struct
-from .nup import FormatError, require, region
+from .nup import FormatError, NupFile, require, region
 
 
 @dataclass
@@ -19,9 +19,10 @@ class Segment:
 class Nso:
     MAX_SEGMENT = 512 * 1024 * 1024
 
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        require(self.path.stat().st_size <= self.MAX_SEGMENT, "NSO input too large")
+    def __init__(self, path: str | Path | NupFile):
+        self.path = path if isinstance(path, NupFile) else Path(path)
+        size = path.member.size if isinstance(path, NupFile) else self.path.stat().st_size
+        require(size <= self.MAX_SEGMENT, "NSO input too large")
         raw = self.path.read_bytes()
         require(len(raw) >= 0x100 and raw[:4] == b"NSO0", "expected NSO0 header")
         self.sha256 = hashlib.sha256(raw).hexdigest()

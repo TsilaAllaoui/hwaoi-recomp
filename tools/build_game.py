@@ -103,7 +103,7 @@ if WIN:
     RT_FLAGS.append('-D_WIN32_WINNT=0x0A00')
     # -Xlinker passes the map path as one argument; -Wl, would split it at any comma in the build dir path
     LINK_FLAGS = ['-fuse-ld=lld', '-Wl,--stack,16777216', '-Xlinker', '"--Map=$builddir/totk.map"']   # the map feeds tools/prof_report.py
-    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
+    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-lcomdlg32', '-ldwmapi', '-limm32', '-lwinmm', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
     VMA_INCLUDE = UCRT.parent / 'include' / 'vma'   # vk_mem_alloc.h; MSYS2 package vulkan-memory-allocator
 else:
     # -no-pie: the lifted modules' function tables (hundreds of thousands of pointers) need no load-time relocation.
@@ -139,7 +139,7 @@ def vma_include():
 
 
 # --toolchain: an llvm-mingw tree. The libraries, headers and DLLs MSYS2 supplies come from the deps directory instead.
-LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-ldwmapi', '-limm32', '-lwinmm', '-lvulkan-1', '-lSDL3', '-lopus',
+LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-lcomdlg32', '-ldwmapi', '-limm32', '-lwinmm', '-lvulkan-1', '-lSDL3', '-lopus',
                   '-l:libvpx.a', '-l:libzstd.a', '-l:libc++.a', '-l:libc++abi.a', '-l:libunwind.a', '-l:libwinpthread.a']
 DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # Runtime sources compiled per install, not in the library: romfs.c includes romfs_config.h, patches.c and ov_zstd.c
@@ -198,6 +198,21 @@ def cmd_arg(s):
 
 def cmd_path(p):
     return cmd_arg(flag_path(p))
+
+
+def pgo_options(mode, out):
+    if mode == 'gen':
+        raw = out / 'pgo' / 'raw'
+        raw.mkdir(parents=True, exist_ok=True)
+        pattern = cmd_arg(f'-fprofile-instr-generate={(raw / "hwaoi-%p.profraw").as_posix()}')
+        return [pattern], ['-DHWAOI_PGO_GEN=1'], ['-fprofile-instr-generate']
+    source = Path(mode).resolve()
+    if not source.is_file() or not source.stat().st_size:
+        raise ValueError(f'missing or empty LLVM profile: {source}')
+    with source.open('rb') as data:
+        digest = hashlib.file_digest(data, 'sha256').hexdigest()[:16]
+    use = cmd_arg(f'-fprofile-instr-use={source.as_posix()}')
+    return [use, f'-DHWAOI_PGO_ID=0x{digest}', '-Wno-profile-instr-unprofiled'], [], []
 
 
 def read_layout(gen):
@@ -763,12 +778,25 @@ def main():
                                                     f'({", ".join(sorted(INSTALL_SIDE))} and modules.c still compile)')
     ap.add_argument('--toolchain-stamp', type=Path, help='validated compiler/dependency identity; changes rebuild objects')
     ap.add_argument('--icon', type=Path, help='an .ico to embed as the executable and window icon')
+    ap.add_argument('--pgo', metavar='gen|FILE', help='instrument the lifted game or optimize it with merged LLVM profile data')
     ap.add_argument('--expected', type=Path,
                     help='expected hashes (default tools/data/expected-<display version>.json)')
     args = ap.parse_args()
 
     gen = (args.gen or ROOT / 'generated' / args.version).resolve()
     out = (args.out or ROOT / 'build' / args.version).resolve()
+    if args.pgo:
+        if args.make_runtime_lib or args.runtime_lib:
+            ap.error('--pgo requires building the complete executable')
+        try:
+            gen_flags, rt_flags, link_flags = pgo_options(args.pgo, out)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
+        if args.pgo != 'gen':
+            GEN_FLAGS[0] = '-O2'
+        GEN_FLAGS.extend(gen_flags)
+        RT_FLAGS.extend(rt_flags)
+        LINK_FLAGS.extend(link_flags)
     extracted = ROOT / 'build' / 'extracted' / args.version
     paths = {'exefs': (args.exefs or extracted / 'exefs').resolve(),
              'romfs': (args.romfs or extracted / 'romfs').resolve(),

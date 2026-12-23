@@ -20,6 +20,7 @@
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "vk.h"
+#include "vk_temporal.h"
 #include "platform/platform.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
@@ -429,6 +430,7 @@ void rt_frame_presented(const tex_t *t, const int crop[4], uint64_t n) {
     fflush(stdout);
     fflush(stderr);
     fs_save_flush();
+    romfs_flush_verification();
     vk_pipeline_save();   // no-op without the Vulkan back end
     prof_write();
     fflush(stderr);
@@ -473,6 +475,7 @@ void rt_boot(void) {
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     hostfn_seal();
+    vk_temporal_prewarm_dlss();
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();

@@ -26,14 +26,15 @@ def align_up(v, a=ALIGN):
 
 
 def layout(exefs):
-    """[(name, base, size)] for the modules present in the ExeFS directory, in load order."""
-    exefs = Path(exefs)
+    """[(name, base, size)] for the available ExeFS modules, in load order."""
+    if not isinstance(exefs, dict):
+        folder = Path(exefs)
+        exefs = {name: folder / name for name in ORDER if (folder / name).exists()}
     out, base = [], FIRST_BASE
     for name in ORDER:
-        path = exefs / name
-        if not path.exists():
+        if name not in exefs:
             continue
-        size = Nso(str(path)).size
+        size = Nso(exefs[name]).size
         out.append((name, base, size))
         base = align_up(base + size)
     if base > ADDRESS_LIMIT:

@@ -13,12 +13,14 @@
 // Every image lives in VK_IMAGE_LAYOUT_GENERAL. Uploads are recorded into the upload batch of vk_memory.c; the replay
 // submits it (vk_upload_flush) before a submission that samples the textures.
 #include <math.h>
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
+#include "fps_profile.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -46,6 +48,7 @@ typedef struct Tex {
     uint32_t wgen;                // page generation of the last upload check
     uint32_t checked;             // submit_epoch of the last check from a draw binding
     int uploaded, released;
+    uint32_t release_epoch;
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
     int last_ch;                  // last vk_mem_changed result of make_fresh: 1 written, 0 clean, -1 not tracked
     struct Tex *next_at;          // other entries at the same storage address
@@ -544,7 +547,7 @@ static void sweep_released(void) {
     while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
 }
 
-// TOTK_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90; 0 = off): above it, each submit drops up to
+// TOTK_TEX_VRAM_PRESSURE (percent of the device-local budget; 0 = off): above it, a sweep drops up to
 // PRESSURE_STEP of the oldest released entries, so a 4 GiB card does not keep RELEASED_MAX released images (each ASTC
 // one decoded to RGBA8) while the heap spills into system memory. A few per submit, for the reason above. Only entries
 // that come back intact are dropped: mirrored ones the GPU never wrote, re-uploaded from their storage. A render target
@@ -552,26 +555,33 @@ static void sweep_released(void) {
 // "left uninitialised" aliases a minute).
 #define PRESSURE_STEP 32
 static int vram_pressure = -1;
+static int pressure_active;
 static uint64_t n_pressure_drops;
 
 static void sweep_pressure(void) {   // tex_lock held
     if (vram_pressure < 0) {
-        const char *s = cfg_get("TOTK_TEX_VRAM_PRESSURE");
-        vram_pressure = s && *s ? atoi(s) : 90;
-        if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
+        vram_pressure = cfg_int("TOTK_TEX_VRAM_PRESSURE");
+        if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = atoi(cfg_meta("TEX_VRAM_PRESSURE")->def);
         rt_log("vk: released textures under VRAM pressure: %s%d%%", vram_pressure ? "dropped above " : "off", vram_pressure);
     }
     if (!vram_pressure || !rel_head || submit_epoch & 7) return;   // the budget query every 8 submits
     uint64_t used, budget;
     int exact;
-    if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
+    if (!vk_mem_vram(&used, &budget, &exact)) return;
+    // Leave headroom once reclaim starts. Transient textures released this frame are likely to return.
+    unsigned stop = vram_pressure > 3 ? (unsigned)vram_pressure - 3 : (unsigned)vram_pressure;
+    pressure_active = used > budget / 100 * (pressure_active ? stop : (unsigned)vram_pressure);
+    if (!pressure_active) return;
+    int critical = used > budget / 100 * 97;
     int dropped = 0;
     for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP; e = next) {
         next = e->rel_next;
+        if (!critical && submit_epoch - e->release_epoch < 24) break;
         if (!e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty) continue;
         destroy_tex(e);
         dropped++, n_pressure_drops++;
     }
+    if (dropped && fps_profile_on) fps_profile_add(FPS_TEXTURE_RECLAIM, 0, dropped);
 }
 
 // ---------------------------------------------------------------- uploads
@@ -657,8 +667,13 @@ static void upload(Tex *e) {
     int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
     int agpu = astc && vk_astc_gpu(), acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK;   // raw blocks to the GPU
     uint32_t n = levels * layers, k = 0;
-    VkBufferImageCopy *rg = calloc(n, sizeof *rg);
-    VkAstcRegion *ar = agpu ? calloc(n, sizeof *ar) : NULL;
+    VkBufferImageCopy local_rg[16], *rg = local_rg;
+    VkAstcRegion local_ar[16], *ar = local_ar;
+    if (n > 16) {
+        rg = malloc(n * sizeof *rg);
+        if (agpu) ar = malloc(n * sizeof *ar);
+        if (!rg || !ar) rt_fatal("vk: out of memory (texture upload regions)");
+    }
     VkDeviceSize total = 0, decoded = 0;
     for (uint32_t lv = 0; lv < levels; lv++)
         for (uint32_t ly = 0; ly < layers; ly++) {
@@ -673,7 +688,9 @@ static void upload(Tex *e) {
     VkCommandBuffer cb = vk_upload_begin();
     VkBuffer sb, rbuf = VK_NULL_HANDLE;
     VmaAllocation ralloc = NULL;
-    uint8_t *stg = vk_staging(total, &sb, NULL), *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;
+    VkDeviceSize stage_base = 0;
+    uint8_t *stg = acheck ? vk_staging(total, &sb, NULL) : vk_upload_staging(total, &sb, &stage_base);
+    uint8_t *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;
     k = 0;
     for (uint32_t lv = 0; lv < levels; lv++)
         for (uint32_t ly = 0; ly < layers; ly++, k++) {
@@ -681,6 +698,8 @@ static void upload(Tex *e) {
             uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
             size_t raw = (size_t)rb * rows * sl;
             uint8_t *dst = stg + rg[k].bufferOffset, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+            if (((astc && !agpu) || rgb) && !tmp) rt_fatal("vk: out of memory (texture expansion)");
+            rg[k].bufferOffset += stage_base;
             if (nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb)) {
                 log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
                             (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
@@ -709,7 +728,7 @@ static void upload(Tex *e) {
     int checked = 0;
     if (agpu) {
         uint64_t a0 = perf_begin();
-        checked = vk_astc_record(cb, sb, total, ar, (int)n, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc, e->pub.image,
+        checked = vk_astc_record(cb, sb, 1, ar, (int)n, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc, e->pub.image,
                                  e->pub.aspect, rbuf);
         perf_end(PERF_ASTC, a0);
         if (!checked)
@@ -722,15 +741,15 @@ static void upload(Tex *e) {
     vk_upload_end();
     if (acheck) {   // waits for the GPU
         vk_upload_flush(1);
-        if (checked) {
+        if (checked && raw_copy) {
             vmaInvalidateAllocation(vk_ctx()->vma, ralloc, 0, VK_WHOLE_SIZE);
             astc_check(e, raw_copy, ar, (int)n, rmap);
         }
         vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
     }
     free(raw_copy);
-    free(ar);
-    free(rg);
+    if (ar != local_ar) free(ar);
+    if (rg != local_rg) free(rg);
     uint64_t dt = kern_now_ns() - u0;
     if (e->uploaded) {
         n_reuploads++, perf_count(PERF_CNT_TEX_REUP);
@@ -1014,6 +1033,7 @@ void vk_texture_release(const tex_t *t) {
     Tex *e = nvn_hm_get(&by_key, &k);
     if (e && !e->released) {
         e->released = 1;
+        e->release_epoch = submit_epoch;
         nreleased++;
         rel_append(e);
         tex_gen_bump(k.addr);
@@ -1091,7 +1111,10 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     TexKey k;
     make_key(&s->t, &k);
     Tex *e = nvn_hm_get(&by_key, &k);
-    if (!e || e->released) {   // MNG hle_nvn.c: a finalized slot follows the live texture at its storage
+    TexVkFormat requested;
+    int explicit_format = s->has_view && s->v.set_format && tex_vk_format(s->v.format, &requested);
+    if (!e || e->released || (explicit_format && !vk_sampled_view_compatible(&e->pub, &requested))) {
+        // A finalized slot follows a live texture at its storage if that image can serve the view.
         // Prefer the live entry that differs from the slot descriptor only in its swizzle: transient render targets
         // share storage, and the newest one at the address is usually another size. The map screen samples its
         // 2250x1080 map target through an (R,G,B,1) descriptor and followed a 960x60 target at the same address.
@@ -1099,6 +1122,8 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         e = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
             if (p->released) continue;
+            // A recycled address can now contain a render target unrelated to a compressed descriptor.
+            if (explicit_format && !vk_sampled_view_compatible(&p->pub, &requested)) continue;
             if (!any) any = p;
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
         }
@@ -1343,8 +1368,35 @@ static int read_aspect(const Tex *e, VkImageAspectFlags *a) {
     }
 }
 
-// Image <-> caller rows through a staging buffer; the GPU copy is waited for.
-static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write) {
+typedef struct {
+    VkBuffer buffer;
+    VmaAllocation alloc;
+    uint8_t *mapped, *dst;
+    Region region;
+    NVNcopyRegion copy;
+    Tex *texture;
+    size_t slice, pixel;
+} TexReadback;
+
+static void readback_rows(const TexReadback *rb) {
+    const Region *g = &rb->region;
+    VmaAllocator vma = vk_ctx()->vma;
+    vmaInvalidateAllocation(vma, rb->alloc, 0, VK_WHOLE_SIZE);
+    for (int z = 0; z < g->nz; z++) {
+        const uint8_t *s = rb->mapped + rb->slice * (size_t)z;
+        uint8_t *m = rb->dst + g->img * (size_t)z;
+        for (size_t y = 0; y < g->hb; y++) {
+            if (rb->pixel)
+                shrink_rgb(rb->texture->t.d.format, s + y * (size_t)rb->copy.width * rb->pixel,
+                           m + y * g->row, (uint32_t)rb->copy.width);
+            else memcpy(m + y * g->row, s + y * g->wb, g->wb);
+        }
+    }
+    vmaDestroyBuffer(vma, rb->buffer, rb->alloc);
+}
+
+// Image <-> caller rows. A write-back can defer the wait and row conversion until its batch is complete.
+static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write, TexReadback *defer) {
     static volatile int32_t n_astc, n_ds;
     VkCtx *c = vk_ctx();
     VkImageAspectFlags aspect;
@@ -1366,6 +1418,7 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
     VmaAllocation sa;
     uint8_t *stg = vk_staging(slice * (size_t)g->nz, &sb, &sa);
     VkBufferImageCopy *rg = calloc((size_t)g->nz, sizeof *rg);
+    if (!rg) rt_fatal("vk: out of memory for texel transfer regions");
     for (int z = 0; z < g->nz; z++) {
         uint8_t *s = stg + slice * (size_t)z;
         const uint8_t *m = mem + (size_t)z * g->img;
@@ -1406,7 +1459,7 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
                 ar[z] = (VkAstcRegion){.src = slice * (size_t)z, .w = w, .h = h, .slices = 1, .level = rg[z].imageSubresource.mipLevel,
                                        .layer = rg[z].imageSubresource.baseArrayLayer, .offset = rg[z].imageOffset};
             uint64_t a0 = perf_begin();
-            done = vk_astc_record(cb, sb, slice * (size_t)g->nz, ar, g->nz, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc,
+            done = vk_astc_record(cb, sb, 1, ar, g->nz, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc,
                                   e->pub.image, aspect, VK_NULL_HANDLE);
             perf_end(PERF_ASTC, a0);
             free(ar);
@@ -1422,20 +1475,15 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
                 VK_ACCESS_2_HOST_READ_BIT);
     }
     vk_upload_end();
-    vk_upload_flush(1);
-    if (!write) {
-        vmaInvalidateAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
-        for (int z = 0; z < g->nz; z++) {
-            const uint8_t *s = stg + slice * (size_t)z;
-            uint8_t *m = mem + (size_t)z * g->img;
-            for (size_t y = 0; y < g->hb; y++) {
-                if (rgb) shrink_rgb(e->t.d.format, s + y * w * ib, m + y * g->row, w);
-                else memcpy(m + y * g->row, s + y * g->wb, g->wb);
-            }
-        }
-    }
     free(rg);
-    vmaDestroyBuffer(c->vma, sb, sa);
+    TexReadback rb = {sb, sa, stg, mem, *g, *r, e, slice, rgb ? ib : 0};
+    if (defer) {
+        *defer = rb;
+        return 1;
+    }
+    vk_upload_flush(1);
+    if (write) vmaDestroyBuffer(c->vma, sb, sa);
+    else readback_rows(&rb);
     return 1;
 }
 
@@ -1452,7 +1500,7 @@ int vk_texture_read_image(const tex_t *t, const view_t *v, const NVNcopyRegion *
     int ok = 0;
     if (e) {
         make_fresh(e);
-        ok = image_texels(e, &g, r, dst, 0);
+        ok = image_texels(e, &g, r, dst, 0, NULL);
     }
     unlock();
     if (!ok) zero_rows(&g, dst);
@@ -1475,7 +1523,7 @@ void vk_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uin
     if (e && e->pub.mirrored && !e->pub.gpu_owned) ok = storage_texels(t, &g, r, dst, 0);
     else if (e) {
         make_fresh(e);
-        ok = image_texels(e, &g, r, dst, 0);
+        ok = image_texels(e, &g, r, dst, 0, NULL);
     }
     unlock();
     if (!ok) zero_rows(&g, dst);
@@ -1497,10 +1545,10 @@ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, co
         if (!storage_texels(t, &g, r, (uint8_t *)src, 1))
             log_limited(&n_bad, "WriteTexels: region outside level %u of texture %#llx", g.level, (unsigned long long)e->pub.addr);
         vk_guest_written((uintptr_t)t->mem, t->L.size);
-        if (e->pub.gpu_owned) image_texels(e, &g, r, (uint8_t *)src, 1);
+        if (e->pub.gpu_owned) image_texels(e, &g, r, (uint8_t *)src, 1, NULL);
         else if (e->uploaded) e->wt_n++;
     } else if (e) {
-        image_texels(e, &g, r, (uint8_t *)src, 1);
+        image_texels(e, &g, r, (uint8_t *)src, 1, NULL);
     }
     unlock();
 }
@@ -1509,7 +1557,21 @@ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, co
 // A mirrored texture the GPU rendered into holds its texels in its image only; its storage keeps what the CPU last put
 // there. The game may still read that storage with the CPU: TotK moves its generated grass maps between pools with
 // memcpy once the GPU is done, and the copy then carried zeros. Such a read writes the image back first.
-static void write_back(Tex *e) {
+enum { WB_BATCH_COPIES = 16, WB_BATCH_BYTES = 32 << 20 };
+
+static void finish_readbacks(TexReadback *jobs, int count) {
+    if (!count) return;
+    assert(count <= WB_BATCH_COPIES);
+    vk_upload_flush(1);
+    for (int i = 0; i < count; i++) {
+        TexReadback *rb = &jobs[i];
+        readback_rows(rb);
+        storage_texels(&rb->texture->t, &rb->region, &rb->copy, rb->dst, 1);
+        free(rb->dst);
+    }
+}
+
+static void queue_write_back(Tex *e, TexReadback *jobs, int *count, size_t *bytes) {
     const nvn_texdesc *d = &e->t.d;
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
     uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
@@ -1521,12 +1583,29 @@ static void write_back(Tex *e) {
                                .depth = is3d ? (int)mip(d->depth, lv) : 1};
             Region g;
             if (!region_of(&e->t, &v, &r, 0, 0, &g)) continue;
-            uint8_t *buf = malloc(g.img * (size_t)g.nz);
+            size_t size = g.img * (size_t)g.nz;
+            // RGB staging expands to RGBA. Use twice the guest bytes to bound both temporary buffers separately.
+            if (*count == WB_BATCH_COPIES || size > WB_BATCH_BYTES / 2 || *bytes + size > WB_BATCH_BYTES / 2) {
+                finish_readbacks(jobs, *count);
+                *count = 0, *bytes = 0;
+            }
+            uint8_t *buf = malloc(size);
             if (!buf) rt_fatal("vk: out of memory for a texture write-back");
-            if (image_texels(e, &g, &r, buf, 0)) storage_texels(&e->t, &g, &r, buf, 1);
-            free(buf);
+            if (image_texels(e, &g, &r, buf, 0, &jobs[*count])) ++*count, *bytes += size;
+            else free(buf);
         }
-    e->gpu_dirty = 0;
+}
+
+static void write_back_hits(Tex **hit, int count) {
+    TexReadback jobs[WB_BATCH_COPIES];
+    int n = 0;
+    size_t bytes = 0;
+    for (int i = 0; i < count; i++) queue_write_back(hit[i], jobs, &n, &bytes);
+    finish_readbacks(jobs, n);
+    for (int i = 0; i < count; i++) {
+        __atomic_store_n(&hit[i]->gpu_dirty, 0, __ATOMIC_RELEASE);
+        perf_count(PERF_CNT_WB);
+    }
 }
 
 // Mirrored textures overlapping [addr, addr+size) that the GPU wrote since their last write-back.
@@ -1594,7 +1673,9 @@ uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size) {
 // first, so where two descriptors share storage the newer render wins.
 void vk_texture_write_back(uint64_t addr, uint64_t size) {
     lock();
-    Tex **hit = malloc(sizeof *hit * (size_t)(nowned + 1));
+    if (!owned_dirty(addr, size, NULL)) { unlock(); return; }
+    Tex *local[16];
+    Tex **hit = nowned <= 16 ? local : malloc(sizeof *hit * (size_t)nowned);
     if (!hit) rt_fatal("vk: out of memory for a texture write-back");
     int n = owned_dirty(addr, size, hit), k = 0;   // owned[] cannot change while tex_lock is held
     for (int i = 0; i < n; i++) {
@@ -1607,10 +1688,9 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
             Tex *x = hit[j];
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
-    for (int i = 0; i < k; i++) write_back(hit[i]);
-    for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
+    write_back_hits(hit, k);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
-    free(hit);
+    if (hit != local) free(hit);
     unlock();
 }
 
@@ -1679,8 +1759,7 @@ void vk_texture_write_back_small(uint64_t fence) {
             Tex *x = hit[j];
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
-    for (int i = 0; i < k; i++) write_back(hit[i]);
-    for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
+    write_back_hits(hit, k);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);
     unlock();
@@ -1940,6 +2019,7 @@ void vk_texture_shutdown(void) {
     free(descriptors.keys), free(descriptors.vals);
     descriptors = (nvn_hmap){.klen = sizeof(VkDescKey)};
     nreleased = 0;
+    pressure_active = 0;
     rel_head = rel_tail = NULL;
     unlock();
 }

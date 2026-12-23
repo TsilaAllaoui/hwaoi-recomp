@@ -92,9 +92,15 @@ static void rec_main(void *arg) {
 
 // ---- producer
 
+static inline void wake_once(void) {
+    // Claim the sleep before setting the event so the next packet leaves the signal alone.
+    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED) && __atomic_exchange_n(&sleeping, 0, __ATOMIC_RELAXED))
+        plat_event_set(&wake_ev);
+}
+
 static void wake(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev);
+    wake_once();
 }
 
 static void wait_space(uint64_t need) {
@@ -124,7 +130,7 @@ static void *put(uint32_t op, size_t bytes) {
 
 static void pub(void) {
     __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev);
+    wake_once();
 }
 
 void rec_drain(void) {

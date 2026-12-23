@@ -37,6 +37,7 @@
 #include "temporal_mv_spv.h"
 #include "vk.h"
 #include "vk_ffx.h"
+#include "vk_dlss.h"
 
 #define BLOOM_FS_PREFIX 0xea72u          // the first bloom pass (top 16 bits of its SPIR-V hash, as passes.txt shows)
 #define CAM_OFF (11 * 16)                // vec4 [11] camera position, [12..15] view-projection
@@ -98,30 +99,29 @@ static int knob(const char *name, int def) {
     return v;
 }
 
-int vk_temporal_wanted(void) { return vk_ffx_wanted(); }
+static const char *temporal_name(void) { return vk_dlss_wanted() ? "DLSS" : "FSR"; }
+
+int vk_temporal_wanted(void) { return vk_ffx_wanted() || vk_dlss_wanted(); }
+int vk_temporal_running(void) { return (vk_ffx_available() || vk_dlss_available()) && !T.failed; }
 
 int vk_temporal_active(void) {
-    if (!vk_ffx_wanted() || T.failed) return 0;
+    if (!vk_temporal_wanted() || T.failed) return 0;
     if (!T.tried) {
         T.tried = 1;
-        if (!vk_ffx_available()) {
+        if (!vk_temporal_running()) {
             T.failed = 1;
-            rt_log("temporal: HWAOI_TEMPORAL=fsr but no FSR upscaler is usable (see the fsr: lines above): rendering "
-                   "unchanged, no jitter");
+            rt_log("temporal: %s unavailable; using the game's renderer", temporal_name());
             return 0;
         }
         T.jit_ok = 0, T.reset = 1;
-        rt_log("temporal: FSR native AA on the lighting target (%s); jitter %s, camera motion %s, sharpness %d",
-               vk_ffx_version(), knob("TEMPORAL_JITTER", 1) ? "on" : "off", knob("TEMPORAL_MV", 1) ? "on" : "off",
-               cfg_int("TOTK_SHARPNESS"));
+        rt_log("temporal: %s; jitter %s, camera motion %s", temporal_name(),
+               knob("TEMPORAL_JITTER", 1) ? "on" : "off", knob("TEMPORAL_MV", 1) ? "on" : "off");
     }
     return 1;
 }
 
-int vk_temporal_running(void) { return vk_ffx_available() && !T.failed; }
-
 static void fail(const char *what) {
-    rt_log("temporal: %s failed: FSR off for this run (rendering unchanged from here on)", what);
+    rt_log("temporal: %s failed; %s disabled for this run", what, temporal_name());
     T.failed = 1, T.jit_ok = 0;
 }
 
@@ -243,15 +243,19 @@ static int size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, uin
     if (T.ctx && T.w == w && T.h == h && T.ow == ow && T.oh == oh) return 1;   // the mode (hdr) follows the sizes
     if (T.ctx) {
         vkDeviceWaitIdle(vk_ctx()->device);
-        vk_ffx_release(T.ctx), T.ctx = NULL;
+        if (vk_dlss_wanted()) vk_dlss_release(T.ctx);
+        else vk_ffx_release(T.ctx);
+        T.ctx = NULL;
         free_img(&T.mv), free_img(&T.zcopy), free_img(&T.out), free_img(&T.cin);
     }
     VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!image2d(w, h, VK_FORMAT_R16G16_SFLOAT, u, &T.mv) || !image2d(w, h, VK_FORMAT_R32_SFLOAT, u, &T.zcopy) ||
         !image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, &T.out) ||
-        (!hdr && !image2d(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, u, &T.cin)))
+        (!hdr && !image2d(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, u, &T.cin))) {
+        free_img(&T.mv), free_img(&T.zcopy), free_img(&T.out), free_img(&T.cin);
         return 0;
+    }
     VkImageMemoryBarrier2 ib[4];
     VkImage im[4] = {T.mv.img, T.zcopy.img, T.out.img, T.cin.img};
     uint32_t nim = T.cin.img ? 4 : 3;
@@ -267,10 +271,35 @@ static int size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, uin
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = nim,
                            .pImageMemoryBarriers = ib};
     vkCmdPipelineBarrier2(cb, &di);
-    T.ctx = vk_ffx_create(w, h, ow, oh, hdr, 1, 0);
+    if (vk_dlss_wanted()) {
+        rec_drain();
+        T.ctx = vk_dlss_create(cb, w, h, ow, oh, hdr);
+        vk_exec_draw_new_cb();
+    } else T.ctx = vk_ffx_create(w, h, ow, oh, hdr, 1, 0);
     if (!T.ctx) return 0;
     T.w = w, T.h = h, T.ow = ow, T.oh = oh, T.reset = 1;
     return 1;
+}
+
+static int record_dlss_warmup(VkCommandBuffer cb, uint64_t fence, uint64_t ticks, void *arg) {
+    (void)fence;
+    (void)ticks;
+    const unsigned *d = arg;
+    return size_for(cb, d[2], d[3], d[0], d[1], d[2] == d[0]);
+}
+
+void vk_temporal_prewarm_dlss(void) {
+    if (!RT_TARGET_HWAOI || !vk_dlss_wanted() ||
+        (rt_config()->gpu && !strcmp(rt_config()->gpu, "null"))) return;
+    unsigned d[4];
+    res_sizes(d, d + 2);
+    if (d[2] < 32 || d[3] < 32 || d[2] > d[0] || d[3] > d[1]) return;
+    if (!vk_init() || !vk_dlss_available()) return;
+    uint64_t start = kern_now_ns();
+    uint64_t fence = vk_sync_submit_record(record_dlss_warmup, d, start);
+    if (!vk_sync_fence_wait(fence, UINT64_MAX)) rt_fatal("temporal: DLSS warmup submission did not complete");
+    if (T.ctx) rt_log("temporal: DLSS ready before gameplay (%.1f ms warmup)", (kern_now_ns() - start) / 1e6);
+    else free_img(&T.mv), free_img(&T.zcopy), free_img(&T.out), free_img(&T.cin);
 }
 
 static int mv_init(void) {
@@ -375,10 +404,11 @@ static int scene_end(VkExec *ex, uint32_t ow, uint32_t oh, int hdr) {
     const VkExecTarget *t = &T.color, *z = &T.depth;
     uint32_t w = t->width, h = t->height;
     vk_exec_barrier(ex);   // ends the pass: what drew the scene is done
+    ex->dirty |= VK_EXEC_DIRTY_ALL;
     VkCommandBuffer cb = ex->cb;
     T.ended = 1;
     if (!mv_init()) return fail("motion pass setup"), 0;
-    if (!size_for(cb, w, h, ow, oh, hdr)) return fail("work image or FSR context creation"), 0;
+    if (!size_for(cb, w, h, ow, oh, hdr)) return fail("work image or temporal context creation"), 0;
     if (T.last_color != t->image) T.reset = 1, T.last_color = t->image;
     T.ux = T.jit_used ? T.jx : 0.0f, T.uy = T.jit_used ? T.jy : 0.0f;
     VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
@@ -407,7 +437,7 @@ static int scene_end(VkExec *ex, uint32_t ow, uint32_t oh, int hdr) {
 // FSR from color (the render size) into T.out (RGBA16F, the output size), then T.out blitted into dst: the lighting
 // target (R11G11B10F), or the game's upscaled 8-bit image. fsr4-vk takes only float colour, so an 8-bit input
 // (upscaling) is blitted into T.cin first; sRGB images decode there and encode again into dst.
-static void fsr(VkExec *ex, VkImage color, VkFormat cf, VkImage dst, uint32_t level, uint32_t layer, int copy) {
+static void temporal_dispatch(VkExec *ex, VkImage color, VkFormat cf, VkImage dst, uint32_t level, uint32_t layer, int copy) {
     VkCommandBuffer cb = ex->cb;
     uint32_t w = T.w, h = T.h, ow = T.ow, oh = T.oh;
     uint64_t now = plat_now_ns();
@@ -432,7 +462,16 @@ static void fsr(VkExec *ex, VkImage color, VkFormat cf, VkImage dst, uint32_t le
         d.color = (VkFfxImage){T.cin.img, VK_FORMAT_R16G16B16A16_SFLOAT, w, h};
     }
     rec_drain();   // FSR records into the command buffer itself: the recorder thread must have made every call so far
-    if (!vk_ffx_dispatch(T.ctx, cb, &d)) return fail("FSR dispatch");
+    int ok;
+    if (vk_dlss_wanted()) {
+        VkImageView input = copy ? T.cin.view : vk_exec_target_view(T.color.img, cf, VK_IMAGE_VIEW_TYPE_2D,
+                                                                 VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+        const VkImageView views[] = {input, T.zcopy.view, T.mv.view, T.out.view};
+        ok = vk_dlss_dispatch(T.ctx, cb, &d, views);
+    } else ok = vk_ffx_dispatch(T.ctx, cb, &d);
+    vk_exec_draw_new_cb();
+    ex->dirty |= VK_EXEC_DIRTY_ALL;
+    if (!ok) return fail("temporal dispatch");
     full_barrier(cb);
     // TEMPORAL_DEBUG=1 (native): the motion vectors (x red, y green, render pixels) in place of the picture
     int dbg = !copy && knob("TEMPORAL_DEBUG", 0);
@@ -446,14 +485,12 @@ static void fsr(VkExec *ex, VkImage color, VkFormat cf, VkImage dst, uint32_t le
     }
     full_barrier(cb);
     ex->recorded += 4;
-    vk_exec_draw_new_cb();   // FSR bound pipelines and descriptors of its own: the next draw binds everything again
-    ex->dirty |= VK_EXEC_DIRTY_ALL;
     T.reset = 0, T.done = 1;
     next_jitter(w, ow);
     if (++T.runs == 1 || T.runs == 300 || T.runs % LOG_EVERY == 0)
-        rt_log("temporal: %llu frames through FSR at %ux%u -> %ux%u (%llu frames without the FSR point, %llu without a "
+        rt_log("temporal: %llu frames through %s at %ux%u -> %ux%u (%llu frames without the temporal point, %llu without a "
                "camera, %llu jitter holds; last jitter %.3f %.3f, camera %.0f %.0f %.0f)",
-               (unsigned long long)T.runs, w, h, ow, oh, (unsigned long long)T.missed, (unsigned long long)T.nocam,
+               (unsigned long long)T.runs, temporal_name(), w, h, ow, oh, (unsigned long long)T.missed, (unsigned long long)T.nocam,
                (unsigned long long)T.holds, (double)T.ux, (double)T.uy, (double)T.cam_pos[0], (double)T.cam_pos[1],
                (double)T.cam_pos[2]);
 }
@@ -461,7 +498,6 @@ static void fsr(VkExec *ex, VkImage color, VkFormat cf, VkImage dst, uint32_t le
 int vk_temporal_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
     if (!vk_temporal_active()) return 0;
     if (T.done) return 0;
-    uint64_t fh = fs ? spirv_hash(fs) : 0;
     // The camera: the lighting draws (fragment shaders ad60a723207be8b6 and, with fewer lights, 1f117d51945d8d8e,
     // whose c3 blocks share the layout) are full-screen draws into the armed target. Any such draw's c3 is taken when
     // its vec4 [11] is a point and [12..15] a view-projection that maps it to clip (0, 0, near, 0), as the camera does.
@@ -476,6 +512,7 @@ int vk_temporal_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                 memcpy(T.cam_pos, v, sizeof T.cam_pos);
                 T.cam_ok = 1;
                 static uint64_t told[4];
+                uint64_t fh = spirv_hash(fs);
                 for (int i = 0; i < 4 && told[i] != fh; i++)
                     if (!told[i]) {
                         told[i] = fh;
@@ -486,17 +523,16 @@ int vk_temporal_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
             }
         }
     }
-    if (T.armed && fh >> 48 == BLOOM_FS_PREFIX && !ex->depth.image && ex->pass_ncolor == 1 &&
+    if (T.armed && !T.ended && !ex->depth.image && ex->pass_ncolor == 1 &&
         ex->color[0].format == FMT_LIGHT && ex->color[0].width * 2 + 2 >= T.color.width &&
-        ex->color[0].width * 2 <= T.color.width + 2) {
-        if (T.ended) return 0;
+        ex->color[0].width * 2 <= T.color.width + 2 && spirv_hash(fs) >> 48 == BLOOM_FS_PREFIX) {
         unsigned o[2], s[2];
         res_sizes(o, s);
         int open = ex->in_pass, native = T.color.width >= o[0];
         if (T.color.level || T.color.base_layer) fail("a lighting target that is not level 0 / layer 0");
         // native: FSR in place now; upscaling: FSR runs in place of the game's EASU (vk_temporal_dispatch)
         else if (scene_end(ex, native ? T.color.width : o[0], native ? T.color.height : o[1], native) && native)
-            fsr(ex, T.color.image, T.color.format, T.color.image, 0, 0, 0);
+            temporal_dispatch(ex, T.color.image, T.color.format, T.color.image, 0, 0, 0);
         if (open) vk_exec_pass_begin(ex);
         return 0;
     }
@@ -534,23 +570,23 @@ int vk_temporal_dispatch(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info
         else in = t, n_in++;
     }
     static int told;
-    uint64_t hash = spirv_hash(cs);
     int fmt_ok = in && out && (in->format == VK_FORMAT_R8G8B8A8_SRGB || in->format == VK_FORMAT_R8G8B8A8_UNORM) &&
                  (out->format == VK_FORMAT_R8G8B8A8_SRGB || out->format == VK_FORMAT_R8G8B8A8_UNORM);
     if (n_in != 1 || n_out != 1 || in->width != T.sw || in->height != T.sh || out->width < o[0] || out->height < o[1] ||
         !fmt_ok) {
         if (told++ < 4)
             rt_log("temporal: a dispatch of cs %016llx at %dx%d groups is not the expected EASU (%d inputs %ux%u fmt %d, "
-                   "%d outputs %ux%u fmt %d): the game's own runs", (unsigned long long)hash, g[0], g[1], n_in,
+                   "%d outputs %ux%u fmt %d): the game's own runs", (unsigned long long)spirv_hash(cs), g[0], g[1], n_in,
                    in ? in->width : 0, in ? in->height : 0, in ? (int)in->format : 0, n_out, out ? out->width : 0,
                    out ? out->height : 0, out ? (int)out->format : 0);
         return 0;
     }
     if (!told) {
         told = 1;
-        rt_log("temporal: FSR replaces the game's EASU (cs %016llx): %ux%u fmt %d -> %ux%u of %ux%u fmt %d", (unsigned long long)hash,
+        rt_log("temporal: %s replaces the game's EASU (cs %016llx): %ux%u fmt %d -> %ux%u of %ux%u fmt %d", temporal_name(),
+               (unsigned long long)spirv_hash(cs),
                T.sw, T.sh, (int)in->format, o[0], o[1], out->width, out->height, (int)out->format);
     }
-    fsr(ex, in->image, in->format, out->image, 0, 0, 1);
+    temporal_dispatch(ex, in->image, in->format, out->image, 0, 0, 1);
     return T.done;
 }

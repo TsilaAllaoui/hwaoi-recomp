@@ -224,7 +224,8 @@ static void grow(void **p,int *cap,size_t n){(void)p;(void)cap;(void)n;CHECK(0);
  puts("staging pools: byte equality, burst retirement and large fallback; no validation errors");return 0;
 }
 '''
-    return '#include "platform/platform.h"\n#include "vk_exec.h"\n#undef vkCmdCopyBuffer\n#undef vkCmdPipelineBarrier2\n'+support+constants+extra+function(memory,'void *vk_staging(')+setup+main
+    staging = function(memory, 'static void *staging_alloc(') + function(memory, 'void *vk_staging(')
+    return '#include "platform/platform.h"\n#include "vk_exec.h"\n#undef vkCmdCopyBuffer\n#undef vkCmdPipelineBarrier2\n'+support+constants+extra+staging+setup+main
 
 @unittest.skipUnless(os.name=='nt' and CC.is_file(),'Windows Vulkan required')
 class VertexCacheGpuTests(unittest.TestCase):
